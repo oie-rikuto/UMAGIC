@@ -948,9 +948,12 @@ def _parse_shutuba_entries(text: str) -> list[dict]:
             trainer_key = trainer_m.group(2) or None
             trainer_name = html.unescape(trainer_m.group(3)).strip()
 
-        hw_m = re.search(r'<td class="Weight">\s*(\d+)<small>\(([+-]?\d+)\)</small>', row)
+        # 増減は前走の体重が無いとき「(前計不)」と出る（外国馬・前走計量不能）。体重自体は
+        # 発表済みなので、増減が数値でなくても体重は取り、増減だけ欠損にする
+        hw_m = re.search(r'<td class="Weight">\s*(\d+)<small>\(([^)]*)\)</small>', row)
         horse_weight = int(hw_m.group(1)) if hw_m else None
-        weight_diff = int(hw_m.group(2)) if hw_m else None
+        wd_m = re.fullmatch(r"[+-]?\d+", hw_m.group(2)) if hw_m else None
+        weight_diff = int(wd_m.group(0)) if wd_m else None
 
         entries.append({
             "number": number, "frame": frame,

@@ -181,3 +181,26 @@ def test_foreign_trained_horse_with_empty_netkeiba_id_still_yields_name():
     assert foreign["trainer_source_key"] is None
     assert foreign["jockey_name"] == "レーン"  # 通常どおりIDありのケース
     assert foreign["affiliation"] is None  # 「地方」は東西どちらにも属さない
+
+
+def test_weight_without_previous_weight_keeps_weight_and_drops_diff():
+    """前走の体重が無い馬（外国馬・前走計量不能）は増減が「(前計不)」と出る。
+
+    旧実装は数値の増減しか受け付けず、**発表済みの体重まで欠損にして**
+    `auto_predict.py` の `weight_confirmed` を偽にしていた（2026-11-29の
+    ジャパンカップで `weight_not_yet` が約50分続いた原因）。体重は取り、
+    増減だけ欠損にする。
+    """
+    body = build_shutuba_html(
+        race_id=202605050812, date_y=2026, date_m=11, date_d=29,
+        course="東京", race_number=12, title="ジャパンカップ", grade="G1",
+        entries=[
+            {"number": 1, "horse_weight": "500", "weight_diff": "前計不"},
+            {"number": 2, "horse_weight": "474", "weight_diff": "0"},
+            {"number": 3, "horse_weight": "510", "weight_diff": "+2"},
+        ],
+    )
+    entries = parse_shutuba(_page(body, "202605050812")).entries
+    assert (entries[0]["horse_weight"], entries[0]["weight_diff"]) == (500, None)
+    assert (entries[1]["horse_weight"], entries[1]["weight_diff"]) == (474, 0)
+    assert (entries[2]["horse_weight"], entries[2]["weight_diff"]) == (510, 2)
