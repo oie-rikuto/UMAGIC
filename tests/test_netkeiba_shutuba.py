@@ -204,3 +204,61 @@ def test_weight_without_previous_weight_keeps_weight_and_drops_diff():
     assert (entries[0]["horse_weight"], entries[0]["weight_diff"]) == (500, None)
     assert (entries[1]["horse_weight"], entries[1]["weight_diff"]) == (474, 0)
     assert (entries[2]["horse_weight"], entries[2]["weight_diff"]) == (510, 2)
+
+
+def test_header_parsed_from_current_layout_without_parentheses_and_labels():
+    """現行の出馬表は方向の括弧・「天候:」・「馬場:」の語が無い。
+
+    2026-12-12に実ページで確認した表記は「15:45発走 / 芝2000m 左&nbsp;A /
+    予報(天候アイコンの aria-label) / `Item03` の1文字」で、旧実装は
+    `surface`・`distance`・`direction`・`weather`・`track_condition` を
+    全て欠損にしていた。Stage 1 の入力になる値なので、旧表記との両対応にする。
+    """
+    old = build_shutuba_html(
+        race_id=202607040311, date_y=2026, date_m=12, date_d=12,
+        course="中京", race_number=11, title="中日新聞杯", grade="G3",
+        surface="芝", direction="左", distance=2000,
+        weather="晴", track_condition="稍重", post_time="15:45",
+        meeting_no=4, meeting_day=3, weight_rule="ハンデ",
+        entries=[{}, {}],
+    ).decode("utf-8")
+    start = old.index('<div class="RaceData01">')
+    end = old.index("</div>", start)
+    current = (
+        '<div class="RaceData01">\n15:45発走 /<!-- <span class="Turf"> -->'
+        '<span> 芝2000m</span> 左&nbsp;A\n\n/ <span>予報</span>'
+        '<span class="Icon_Weather02 Icon_W01" role="img" aria-label="晴" title="晴"></span>\n\n'
+        '<span class="Item03"> 稍</span>\n\n<span class="Item05">/ 直線：中横風</span>\n'
+    )
+    html = old[:start] + current + old[end:]
+    r = parse_shutuba(_page(html.encode("utf-8"), 202607040311)).race
+    assert (r["surface"], r["distance"], r["direction"]) == ("芝", 2000, "左")
+    assert (r["weather"], r["track_condition"], r["post_time"]) == ("晴", "稍重", "15:45")
+
+
+def test_dirt_track_condition_is_read_from_item04():
+    """現行の出馬表はダートの馬場状態を `Item03` ではなく `Item04` に出す。
+
+    2026-12-13のカペラS（中山ダ1200・稍重）で、`Item03` しか見ない実装は
+    `track_condition` を欠損にした。芝は `Item03` のままなので両方を読む。
+    """
+    old = build_shutuba_html(
+        race_id=202606050411, date_y=2026, date_m=12, date_d=13,
+        course="中山", race_number=11, title="カペラS", grade="G3",
+        surface="ダート", direction="右", distance=1200,
+        weather="曇", track_condition="稍重", post_time="15:20",
+        meeting_no=5, meeting_day=4, weight_rule="別定",
+        entries=[{}, {}],
+    ).decode("utf-8")
+    start = old.index('<div class="RaceData01">')
+    end = old.index("</div>", start)
+    current = (
+        '<div class="RaceData01">\n15:20発走 /<!-- <span class="Turf"> -->'
+        '<span> ダ1200m</span> 右\n\n'
+        '/ <span class="Icon_Weather02 Icon_W02" role="img" aria-label="曇" title="曇"></span>\n\n\n'
+        '<span class="Item04"> 稍</span>\n<span class="Item05">/ 直線：弱向風</span>\n'
+    )
+    html = old[:start] + current + old[end:]
+    r = parse_shutuba(_page(html.encode("utf-8"), 202606050411)).race
+    assert (r["surface"], r["distance"], r["direction"]) == ("ダート", 1200, "右")
+    assert (r["weather"], r["track_condition"], r["post_time"]) == ("曇", "稍重", "15:20")

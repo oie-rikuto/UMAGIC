@@ -831,7 +831,9 @@ def _parse_shutuba_header(text: str, race_id: int) -> dict:
         pt_m = re.search(r"(\d{1,2}:\d{2})\s*発走", info)
         if pt_m:
             post_time = pt_m.group(1)
-        sd_m = re.search(r"(芝|ダ)\s*(\d+)m\s*\(\s*(右|左|直線)?", info)
+        # 方向の前の括弧は旧表記（「芝2000m (左 C)」）にだけある。2026-12-12に
+        # 実測した現行表記は「芝2000m 左 A」で括弧が無い
+        sd_m = re.search(r"(芝|ダ)\s*(\d+)m\s*\(?\s*(右|左|直線)?", info)
         if sd_m:
             surface = {"芝": "芝", "ダ": "ダート"}[sd_m.group(1)]
             distance = int(sd_m.group(2))
@@ -839,12 +841,24 @@ def _parse_shutuba_header(text: str, race_id: int) -> dict:
         w_m = re.search(r"天候\s*[:：]\s*(\S+)", info)
         if w_m:
             weather = w_m.group(1)
+        else:
+            # 現行表記は「天候:」の語が無く、天候アイコンの aria-label だけにある
+            wi_m = re.search(r'class="Icon_Weather[^"]*"[^>]*aria-label="([^"]+)"', data01_m.group(1))
+            if wi_m:
+                weather = wi_m.group(1)
+        # shutubaページは馬場状態を1文字に略す（archiveページは「稍重」
+        # 「不良」とフル表記、`001-schema.md` の CHECK もフル表記を要求
+        # するため展開する）。実測（2024年11月、東京・福島）で確認
         tc_m = re.search(r"馬場\s*[:：]\s*(\S+)", info)
         if tc_m:
-            # shutubaページは馬場状態を1文字に略す（archiveページは「稍重」
-            # 「不良」とフル表記、`001-schema.md` の CHECK もフル表記を要求
-            # するため展開する）。実測（2024年11月、東京・福島）で確認
-            track_condition = {"良": "良", "稍": "稍重", "重": "重", "不": "不良"}.get(tc_m.group(1))
+            tc_abbr = tc_m.group(1)
+        else:
+            # 現行表記は「馬場:」の語が無く、1文字だけが入る。芝は `Item03`、
+            # ダートは `Item04`（2026-12-13のカペラSで確認）
+            ti_m = re.search(r'class="Item0[34]">\s*([良稍重不])', data01_m.group(1))
+            tc_abbr = ti_m.group(1) if ti_m else None
+        if tc_abbr:
+            track_condition = {"良": "良", "稍": "稍重", "重": "重", "不": "不良"}.get(tc_abbr)
 
     data02_m = re.search(r'<div class="RaceData02">(.*?)</div>', block, re.S)
     meeting_no = meeting_day = None
