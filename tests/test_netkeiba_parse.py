@@ -623,6 +623,30 @@ def test_owner_id_link_pattern_recognized():
     assert _parse_id_link(cell) == "180800"
 
 
+def test_id_link_recognized_with_absolute_url():
+    """2026-09-05以降の結果ページは絶対リンク。相対と同じIDを取る（`D-212`）。
+
+    旧パターンは先頭が `/` のリンクしか受け付けず、9/5以降の全出走行で馬・騎手・
+    調教師・馬主のIDが取れなかった（馬は `name:` の代用キーに落ちた）。
+    """
+    from umagic.sources.netkeiba import _parse_id_link, _parse_link_name
+    base = "https://db.netkeiba.com"
+    cases = [
+        (f'<a href="{base}/horse/2024107165/" title="ジーティーマイカ">ジーティーマイカ</a>', "2024107165"),
+        (f'<a href="{base}/jockey/result/recent/01126/" title="北村友">北村友</a>', "01126"),
+        (f'[東]<a href="{base}/trainer/result/recent/01210/" title="堀宣行">堀宣行</a>', "01210"),
+        (f'<a href="{base}/owner/result/recent/180800/" title="東京ホースレーシング">東京ホースレーシング</a>', "180800"),
+        # 相対リンク（2025年以前）も従来どおり
+        ('<a href="/horse/2022110081/" title="テーオーエルビス">テーオーエルビス</a>', "2022110081"),
+    ]
+    for cell, expected in cases:
+        assert _parse_id_link(cell) == expected, cell
+    # 絶対リンクでもIDが空（海外調教馬など）なら None（`D-206` の空ID対応を保つ）
+    assert _parse_id_link(f'<a href="{base}/horse/" title="ファストネットワーク">ファストネットワーク</a>') is None
+    # 名前の取得はリンクの形に依存しない
+    assert _parse_link_name(cases[2][0]) == "堀宣行"
+
+
 def test_trainer_name_excludes_affiliation_marker():
     """調教師欄は先頭に [東] 等が付く。名前に混ぜない（D-057）。"""
     from umagic.sources.netkeiba import _parse_link_name

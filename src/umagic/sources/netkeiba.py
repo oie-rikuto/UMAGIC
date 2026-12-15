@@ -409,8 +409,13 @@ def _parse_id_link(cell_html: str) -> str | None:
     # `D-206`）。海外調教馬など netkeiba に登録IDを持たない実体は
     # `href="/horse/"`（ID部分が空）になり、`\w+` のままだと正規表現
     # 全体が不一致になって取れるはずのIDまで失われる
+    # 先頭の `https://db.netkeiba.com` は任意にする。2025年までの結果ページは
+    # 相対リンク（`href="/horse/2022110081/"`）だが、2026-09-05以降は絶対リンク
+    # （`href="https://db.netkeiba.com/horse/2024107165/"`）になり、相対だけを
+    # 前提にした旧パターンは馬・騎手・調教師・馬主のIDを全て取り逃した（`D-212`）
     m = re.search(
-        r'href="/(?:horse|jockey/result/recent|trainer/result/recent|owner/result/recent)'
+        r'href="(?:https?://db\.netkeiba\.com)?/'
+        r'(?:horse|jockey/result/recent|trainer/result/recent|owner/result/recent)'
         r'/(\w*)/?"',
         cell_html,
     )
