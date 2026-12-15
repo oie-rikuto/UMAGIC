@@ -114,6 +114,29 @@ FAIL_CHECKS: dict[str, str] = {
 # ため、`races.date` から年を引くと失敗分が年代別集計から丸ごと消える。
 
 WARN_CHECKS: dict[str, dict[str, str]] = {
+    # `D-212`: 馬・騎手・調教師のIDの欠損。2026-09-05以降の結果ページはリンクが絶対URLに
+    # 変わり、旧パターンが全IDを取り逃したが、馬は `name:` の代用キーで制約を通り、
+    # `fail` 系は1件も出なかった。年別に率を出せば、ある年から100%になる形で見える
+    "runner_ids_missing": {
+        "by_year": """
+            SELECT YEAR(r.date) AS bucket,
+                   COUNT(*) FILTER (WHERE ru.jockey_id IS NULL OR ru.trainer_id IS NULL) AS num,
+                   COUNT(*) AS den
+            FROM runners ru JOIN races r USING (race_id)
+            GROUP BY 1 ORDER BY 1
+        """,
+    },
+    "horse_name_keyed": {
+        "by_year": """
+            SELECT YEAR(r.date) AS bucket,
+                   COUNT(*) FILTER (WHERE s.source_key LIKE 'name:%') AS num,
+                   COUNT(*) AS den
+            FROM runners ru JOIN races r USING (race_id)
+            LEFT JOIN source_ids s ON s.entity_type = 'horse'
+                 AND s.internal_id = ru.horse_id AND s.source = ru.source
+            GROUP BY 1 ORDER BY 1
+        """,
+    },
     "corners_missing": {
         "by_year": """
             SELECT YEAR(r.date) AS bucket,

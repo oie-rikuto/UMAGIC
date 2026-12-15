@@ -363,3 +363,27 @@ def test_quality_findings_recorded_without_deleting_source_data(conn):
         "SELECT check_id, severity FROM quality_findings WHERE run_id=?", [report.run_id],
     ).fetchall()
     assert ("orphan_race", "fail") in findings
+
+
+# --- D-212: ID欠損の warn 系 --------------------------------------------------
+
+def test_runner_ids_missing_warn_counts_null_person_ids(conn):
+    """騎手・調教師のIDが無い出走行を数える。2026-09-05以降の結果ページの表記変更で
+    全行のIDが取れなかったとき、`fail` 系は0件のままだった（`D-212`）。"""
+    _clean_race(conn)  # `_runner` は jockey_id・trainer_id を入れないので、4行とも欠損
+    report = run_quality_checks(conn)
+    w = report.warns["runner_ids_missing"]
+    assert (w.num, w.den) == (4, 4)
+    assert report.n_fail == 0  # warn は終了コードに影響しない
+
+
+def test_horse_name_keyed_warn_counts_name_prefixed_keys(conn):
+    """馬が `name:` の代用キーで登録された出走行を数える。"""
+    _clean_race(conn)
+    conn.execute(
+        "INSERT INTO source_ids VALUES ('horse', 1, 'netkeiba_jra', 'name:テスト馬', ?)", [NOW])
+    conn.execute(
+        "INSERT INTO source_ids VALUES ('horse', 2, 'netkeiba_jra', '2020100001', ?)", [NOW])
+    report = run_quality_checks(conn)
+    w = report.warns["horse_name_keyed"]
+    assert (w.num, w.den) == (1, 4)

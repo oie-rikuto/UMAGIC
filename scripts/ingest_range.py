@@ -96,6 +96,27 @@ def main() -> int:
     report = run_quality_checks(conn, scope_from=args.date_from, scope_to=args.date_to)
     print()
     print(report.to_markdown())
+
+    # `D-212`: 取り込んだ範囲で、騎手・調教師のIDが取れていない行、馬が `name:` の代用キーに
+    # 落ちた行が1%を超えたら、パーサーの不具合を疑って異常終了にする。`fail` 系は
+    # この欠損を検出できず、2026-09-05以降の約3か月間、誰も気づかなかった
+    n, n_person, n_name = conn.execute(
+        """
+        SELECT COUNT(*),
+               COUNT(*) FILTER (WHERE ru.jockey_id IS NULL OR ru.trainer_id IS NULL),
+               COUNT(*) FILTER (WHERE s.source_key LIKE 'name:%')
+        FROM runners ru JOIN races r USING (race_id)
+        LEFT JOIN source_ids s ON s.entity_type = 'horse' AND s.internal_id = ru.horse_id
+             AND s.source = ru.source
+        WHERE r.date BETWEEN ? AND ?
+        """,
+        [args.date_from, args.date_to],
+    ).fetchone()
+    if n and (n_person / n > 0.01 or n_name / n > 0.01):
+        print(f"\n!! ID欠損: 出走{n}行のうち、騎手・調教師のIDが無い行が{n_person}行、"
+              f"馬が name: の代用キーの行が{n_name}行。結果ページの表記が変わった可能性が高い"
+              "（D-212）。このDBを学習・予測に使わないこと", flush=True)
+        return 1
     return report.exit_code
 
 
