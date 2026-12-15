@@ -998,8 +998,15 @@
       完了（2026-12-15）: **馬の全走成績**（`https://db.netkeiba.com/horse/result/<id>/`）は静的HTMLで取れ、地方・海外の走を含む（チャンピオンズCを勝ったミッキーファイトは、日本テレビ盃・帝王賞・かしわ記念・JBCクラシックなどの地方交流重賞の成績がJRAのDBに無かった）。**調教**（`https://race.netkeiba.com/race/oikiri.html?race_id=<id>`）は静的HTMLで取れるが、中身は馬ごとの評価の一言と記号（例: 好気配・B）で、追い切りの時計は取れていない。robots.txtの拒否は出なかった。16頭ならそれぞれ約80秒。**MCPツールにするかどうかは未決**
 - [x] 有馬記念（12/27）に向けて、MCPサーバーとエージェント指示を見直す（`D-212`・`D-213`・`D-214`）
       完了（2026-12-15）: `predict_race`が`data_health`（履歴走数・最終出走日・DBの取り込みの遅れ）を返す。`horse_form`（出走馬の全走成績・調教評価）と`market_snapshot`（取得時刻つきの単勝・複勝・ワイドのオッズ）を足し、MCPサーバーは13ツールになった。`log_prediction`は`market_snapshot`・`data_health`を記録に残す。`auto_predict.py`は報告済みのフラグが無いときに、同じ情報を取る（阪神JFで通しの所要118秒）。`selector-v1`の手順を運用面で改訂した（核心の仮説は変えていない）。テスト525件がパス。**MCPサーバーは再起動しないと、新しいツールを読み込まない**
+- [x] 血統が空の馬を補う（`D-215`、`Q-052`）
+      完了（2026-12-15）: 原因は、`fetch_pedigree.py`が8月に1度走っただけで、2025〜2026年の馬9,810頭が取得されていなかったこと。2026年のG1 8レース（桜花賞・皐月賞・NHKマイルC・オークス・ダービー・秋華賞・菊花賞・阪神JF）は全頭が空のまま予測されていた。予測の直前に補う（`build_overlay(pedigree=)`、本番DBは書き換えない）、`fetch_pedigree.py`をDBを短く開く形に直して直近の重賞経験馬から背景で開始、品質検査の`warn`と取り込み後の案内を追加した。阪神JFで、対象18頭を補うと勝率の差は平均0.0078（1位は不変、上位3頭は1頭入れ替わり）。テスト557件がパス
+      **背景の補完は継続中**（9,810頭、約13.6時間、再開可能）。ログは`data/fetch_pedigree_backfill.log`
+- [ ] 血統の補完が終わったら、推論キャッシュを再構築し、記録済みの17レースを予測し直して効果を測る（`D-215`・`Q-052`）
+      完了条件: `fetch_pedigree.py`が`http_error`・`unparsed`を含めて全頭を処理し、`build_prediction_cache.py`で再構築した後、記録済みの予想との勝率の差とモデル1位の変化を、レース別に報告する。有馬記念（12/27）の前に終えることが望ましい
+- [x] JRA公式の含水率・クッション値を取るツールを足す（`D-216`）
+      完了（2026-12-15）: `track_measure`（MCP）。`robots.txt`は全許可、値は静的なHTML断片（`_data_cushion.html`・`_data_moist.html`）で取れる。`auto_predict.py`の`live_context`と`log_prediction`の`track_measure`にも含めた。過去分（含水率は2018-07〜、クッション値は2020-09〜）は開催ごとのPDFで、取り込むかは`Q-053`の確認が先。テスト17件
 - [ ] 有馬記念（12/27・中山芝2500m）の予想を、`D-208`の自動化で行う
-      完了条件: 枠順確定後に、出走馬の血統（`Q-052`）を個別に取得し、`auto_predict.py`の`data_health`・`horse_form`・`market_snapshot`を確認したうえで、パターンA（`log_prediction`）とパターンBを、買い目の型をレースの形から選んで報告する
+      完了条件: 枠順確定後に、出走馬の血統が`pedigree_fill`・`data_health.pedigree_missing_numbers`で補われていることと、`track_measure`の12/25〜12/27の測定を確認し、`auto_predict.py`の`data_health`・`horse_form`・`market_snapshot`を確認したうえで、パターンA（`log_prediction`）とパターンBを、買い目の型をレースの形から選んで報告する
 
 ## オッズを特徴量にする経路（`D-171`〜`D-173`。`D-002` の一時的な例外）
 

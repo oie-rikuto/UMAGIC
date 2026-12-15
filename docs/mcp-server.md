@@ -12,7 +12,7 @@
 
 | ツール | できること |
 |---|---|
-| `predict_race(race_id)` | まだ発走していないJRAレースの各馬の勝率と、**`data_health`（履歴走数・最終出走日・DBの取り込みの遅れ、`D-214`）**を返す。推論キャッシュ（`D-183`）利用で20秒程度。戻り値に「市場への優位は未実証」という留保を毎回含む |
+| `predict_race(race_id)` | まだ発走していないJRAレースの各馬の勝率と、**`data_health`（履歴走数・最終出走日・DBの取り込みの遅れ・血統が空の馬番、`D-214`・`D-215`）**と、**`pedigree_fill`（DBに血統が無かった馬を、予測の直前に取って補った結果。`remaining_numbers`が空でなければ同じ引数で呼び直す。`explain_race`・`suggest_exotic_bets`も同じ補完をする）**を返す。推論キャッシュ（`D-183`）利用で20秒程度。戻り値に「市場への優位は未実証」という留保を毎回含む |
 | `explain_race(race_id, top_k)` | 同じレースの**スコアの内訳**を`F-xxx`単位で返す（`D-192`、SHAP値）。「なぜその評価をしたか」を、人手で計算できない量（`F-304`速度指数・`F-809`キャリア成績率等）に分解する |
 | `suggest_exotic_bets(race_id, bet_type, top_n)` | `馬連`/`馬単`/`ワイド`/`3連複`/`3連単`の組み合わせをHarville近似で概算する（`D-202`）。**参考値であり検証されていない**（`D-153`が複勝で実測した過大評価と同種の偏りが疑われる）。`log_prediction`では記録・採点できない |
 | `query_history(sql, max_rows)` | 本番DB（38,861レース・546,304出走行）に**読み取り専用**SQLを投げる（`D-192`）。過去の傾向を自由に問い合わせる |
@@ -24,6 +24,7 @@
 | `list_logged_predictions(agent)` | 記録の一覧 |
 | `horse_form(race_id, numbers, last_n, time_budget_sec)` | 出走馬ごとの**全走成績（地方・海外を含む）**と調教の評価（`D-214`）。`jra_starts_missing_from_db`は、馬ページにあるJRAの走でDBの最終出走日より後のもの（モデルが見ていない走）。1頭5秒の間隔のため16頭で約80秒かかるので、`time_budget_sec`（既定45秒）で止めて`remaining_numbers`を返す。**空になるまで同じ引数で繰り返し呼ぶ** |
 | `market_snapshot(race_id, model_probs)` | 単勝・複勝・ワイドのオッズを、取得時刻つきで返す（`D-214`）。`model_probs`を渡すと、馬ごとの比（モデル÷市場）も付く。`log_prediction`の`market_snapshot`にそのまま渡して、記録した時刻のオッズを残す |
+| `track_measure(race_id, date)` | そのレースの開催場の、JRA公式の**含水率・クッション値**を測定時刻つきで返す（`D-216`）。金曜午前・土日早朝の測定が日付ごとに並び、前日からの変化が読める。`date`を渡すとその日を`target_day`に取り出す（朝の測定前は`None`）。公開情報で優位の根拠にはならない。`log_prediction`の`track_measure`にそのまま渡せる |
 | `read_source(path)` | 実装本体（`.py`）・仕様書（`docs/spec/*.md`）の中身をそのまま返す |
 
 `predict_race` の `race_id` は netkeiba の12桁レースID（例:

@@ -126,6 +126,19 @@ WARN_CHECKS: dict[str, dict[str, str]] = {
             GROUP BY 1 ORDER BY 1
         """,
     },
+    # `D-215`: 血統（父）が空の出走行。`fetch_pedigree.py` を取り込みのたびに走らせないと、
+    # 新しい馬の分だけ空のまま残る（2025年31%・2026年65%、`Q-052`）。モデルは2歳・3歳の血統を
+    # 持たないまま予測していたが、`fail` 系では1件も出なかった。取り込み直後は新馬の分だけ
+    # 空になるのは正常で、`fetch_pedigree.py` の実行後に0へ近づくかを見る
+    "pedigree_missing": {
+        "by_year": """
+            SELECT YEAR(r.date) AS bucket,
+                   COUNT(*) FILTER (WHERE h.sire_id IS NULL) AS num,
+                   COUNT(*) AS den
+            FROM runners ru JOIN races r USING (race_id) JOIN horses h USING (horse_id)
+            GROUP BY 1 ORDER BY 1
+        """,
+    },
     "horse_name_keyed": {
         "by_year": """
             SELECT YEAR(r.date) AS bucket,

@@ -166,4 +166,16 @@ def test_market_snapshot_and_data_health_are_stored_and_do_not_break_listing(set
 
 def test_record_without_new_fields_keeps_the_old_json_shape():
     d = json.loads(_record().to_json())
-    assert "market_snapshot" not in d and "data_health" not in d
+    assert "market_snapshot" not in d and "data_health" not in d and "track_measure" not in d
+
+
+def test_track_measure_is_stored_when_given(tmp_path):
+    """記録した時点の含水率・クッション値（`D-215`）が、そのまま残る。"""
+    log = tmp_path / "log.jsonl"
+    tm = {"course": "中山", "target_day": {"date": "2026-12-27", "cushion": {"value": 9.4, "label": "標準"}}}
+    rec = PredictionRecord(
+        race_id=1, race_date="2026-09-05", logged_at=now_iso(), agent="selector-v1",
+        picks=[Pick(bet_type="複勝", horse_numbers=[3])], track_measure=tm,
+    )
+    append_prediction(rec, log_path=log)
+    assert json.loads(log.read_text(encoding="utf-8").splitlines()[0])["track_measure"] == tm

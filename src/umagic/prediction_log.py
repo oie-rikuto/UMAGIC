@@ -83,6 +83,9 @@ class PredictionRecord:
     # 無いとき（旧記録・渡されなかったとき）は `None` で、JSONにも出さない
     market_snapshot: dict | None = None
     data_health: dict | None = None
+    # 記録した時点のJRA公式の馬場情報（含水率・クッション値、`track_measure`、`D-216`）。
+    # 馬場状態（良・稍重…）の4段階より細かい情報を、後から読み返せるように残す
+    track_measure: dict | None = None
 
     def to_json(self) -> str:
         d = {
@@ -101,6 +104,8 @@ class PredictionRecord:
             d["market_snapshot"] = self.market_snapshot
         if self.data_health is not None:
             d["data_health"] = self.data_health
+        if self.track_measure is not None:
+            d["track_measure"] = self.track_measure
         return json.dumps(d, ensure_ascii=False)
 
 

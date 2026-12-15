@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -67,14 +68,34 @@ def _resolve_entities(
     return resolved, next_id
 
 
-def build_overlay(conn: duckdb.DuckDBPyConnection, shutuba: ParsedShutuba) -> int:
+def _attach_prod(conn: duckdb.DuckDBPyConnection, attempts: int = 20, wait_sec: float = 1.0) -> None:
+    """本番DBを読み取り専用で `ATTACH` する。`fetch_pedigree.py` が書き込みの最中だと
+    ロックがぶつかる（`D-215`）ので、短く待って開き直す。"""
+    for i in range(attempts):
+        try:
+            conn.execute(f"ATTACH '{PROD_DB_PATH}' AS prod (READ_ONLY)")
+            return
+        except duckdb.IOException:
+            if i == attempts - 1:
+                raise
+            time.sleep(wait_sec)
+
+
+def build_overlay(
+    conn: duckdb.DuckDBPyConnection, shutuba: ParsedShutuba,
+    pedigree: dict[str, dict] | None = None,
+) -> int:
     """`:memory:` 接続 `conn` に `prod`（本番DB、読み取り専用）を ATTACH し、
     `races`/`runners`/`horses`/`jockeys`/`trainers`/`owners`/`source_ids`/
     `payouts`/`odds`/`laps` を「本番 ∪ 対象レース」の VIEW として作る。
 
+    `pedigree`（馬ID → `{sire_key, dam_key, damsire_key}`）を渡すと、その馬の血統を
+    重ねる。本番DBで血統が空の既知の馬は、**本番を書き換えず**ビュー上で上書きする
+    （`D-215`）。DBに居ない馬は、これまでどおり新規として足す。
+
     戻り値: 対象レースの `race_id`（`shutuba.race["race_id"]` と同じ）。
     """
-    conn.execute(f"ATTACH '{PROD_DB_PATH}' AS prod (READ_ONLY)")
+    _attach_prod(conn)
     r = shutuba.race
     fetched_at = datetime.now(timezone.utc)
 
@@ -93,7 +114,14 @@ def build_overlay(conn: duckdb.DuckDBPyConnection, shutuba: ParsedShutuba) -> in
             "build_overlay はまだ結果の無いレース専用のため、この重ね合わせは行いません。"
         )
 
-    horse_ids, _ = _resolve_entities(conn, "horse", [e["horse_source_key"] for e in shutuba.entries])
+    pedigree = pedigree or {}
+    horse_keys = [e["horse_source_key"] for e in shutuba.entries]
+    ancestor_keys = [
+        k for p in pedigree.values() for k in (p.get("sire_key"), p.get("dam_key"), p.get("damsire_key")) if k
+    ]
+    # 祖先も同じ呼び出しで解決する。別々に呼ぶと、一時IDの連番が出走馬と衝突する
+    all_horse_ids, _ = _resolve_entities(conn, "horse", horse_keys + ancestor_keys)
+    horse_ids = {k: all_horse_ids[k] for k in horse_keys}
     jockey_ids, _ = _resolve_entities(
         conn, "jockey", [e["jockey_source_key"] for e in shutuba.entries if e["jockey_source_key"]],
     )
@@ -122,10 +150,26 @@ def build_overlay(conn: duckdb.DuckDBPyConnection, shutuba: ParsedShutuba) -> in
         hid = horse_ids[e["horse_source_key"]]
         jid = jockey_ids.get(e["jockey_source_key"]) if e["jockey_source_key"] else None
         tid = trainer_ids.get(e["trainer_source_key"]) if e["trainer_source_key"] else None
+        ped = pedigree.get(e["horse_source_key"])
+        sire_id, dam_id, damsire_id = (
+            (all_horse_ids.get(ped.get(role)) if ped.get(role) else None)
+            for role in ("sire_key", "dam_key", "damsire_key")
+        ) if ped else (None, None, None)
         if (hid,) not in known_horses:
             new_horses.append({"horse_id": hid, "name": e["horse_name"], "birth": None,
-                                "sire_id": None, "dam_id": None, "damsire_id": None,
+                                "sire_id": sire_id, "dam_id": dam_id, "damsire_id": damsire_id,
                                 "source": PENDING_SOURCE, "fetched_at": fetched_at})
+        elif sire_id is not None:
+            # 本番DBでは血統が空の既知の馬。本番の行を写して、血統だけ重ねて上書きする
+            name, birth, source, prod_fetched = conn.execute(
+                "SELECT name, birth, source, fetched_at FROM prod.horses WHERE horse_id = ?", [hid],
+            ).fetchone()
+            new_horses.append({"horse_id": hid, "name": name, "birth": birth,
+                                "sire_id": sire_id, "dam_id": dam_id, "damsire_id": damsire_id,
+                                "source": source,
+                                # 本番の値は tz なし。新規の馬の `fetched_at`（UTC）と混ぜると Polars が型を決められない
+                                "fetched_at": prod_fetched.replace(tzinfo=timezone.utc)
+                                if prod_fetched.tzinfo is None else prod_fetched})
         if jid is not None and (jid,) not in known_jockeys:
             new_jockeys.append({"jockey_id": jid, "name": e["jockey_name"],
                                  "source": PENDING_SOURCE, "fetched_at": fetched_at})
@@ -152,6 +196,19 @@ def build_overlay(conn: duckdb.DuckDBPyConnection, shutuba: ParsedShutuba) -> in
         + [{"entity_type": "trainer", "internal_id": v, "source": "netkeiba_jra", "source_key": k,
             "fetched_at": fetched_at} for k, v in trainer_ids.items()]
     )
+    if ancestor_keys:
+        # 本番に無い祖先だけ、一時IDの対応を足す（本番にある祖先は、本番の対応をそのまま使う）
+        known_anc = {
+            r[0] for r in conn.execute(
+                "SELECT source_key FROM prod.source_ids WHERE entity_type = 'horse' AND source_key = ANY(?)",
+                [list(dict.fromkeys(ancestor_keys))],
+            ).fetchall()
+        }
+        source_id_rows += [
+            {"entity_type": "horse", "internal_id": all_horse_ids[k], "source": "netkeiba_jra",
+             "source_key": k, "fetched_at": fetched_at}
+            for k in dict.fromkeys(ancestor_keys) if k not in known_anc and k not in horse_ids
+        ]
     source_ids_df = pl.DataFrame(source_id_rows)
 
     conn.register("_races_new", races_df)
@@ -185,7 +242,12 @@ def build_overlay(conn: duckdb.DuckDBPyConnection, shutuba: ParsedShutuba) -> in
 
     conn.execute("CREATE VIEW races AS SELECT * FROM prod.races UNION ALL BY NAME SELECT * FROM pending_races")
     conn.execute("CREATE VIEW runners AS SELECT * FROM prod.runners UNION ALL BY NAME SELECT * FROM pending_runners")
-    conn.execute("CREATE VIEW horses AS SELECT * FROM prod.horses UNION ALL BY NAME SELECT * FROM pending_horses")
+    # `pending_horses` に同じ `horse_id` があれば（血統の上書き）、本番側の行は除く
+    conn.execute(
+        "CREATE VIEW horses AS SELECT * FROM prod.horses "
+        "WHERE horse_id NOT IN (SELECT horse_id FROM pending_horses) "
+        "UNION ALL BY NAME SELECT * FROM pending_horses"
+    )
     conn.execute("CREATE VIEW jockeys AS SELECT * FROM prod.jockeys UNION ALL BY NAME SELECT * FROM pending_jockeys")
     conn.execute("CREATE VIEW trainers AS SELECT * FROM prod.trainers UNION ALL BY NAME SELECT * FROM pending_trainers")
     conn.execute("CREATE VIEW owners AS SELECT * FROM prod.owners")

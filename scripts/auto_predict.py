@@ -36,7 +36,9 @@ import polars as pl  # noqa: E402
 
 from umagic.cache import LocalCacheFetcher, RobotsDisallowed  # noqa: E402
 from umagic.harville import SUPPORTED_BET_TYPES, top_combos  # noqa: E402
+from umagic import inference  # noqa: E402
 from umagic.inference import build_overlay  # noqa: E402
+from umagic.pedigree import pedigree_for_entries  # noqa: E402
 from umagic.production_model import (  # noqa: E402
     CACHE_META_FILENAME,
     explain_with_cache,
@@ -44,6 +46,7 @@ from umagic.production_model import (  # noqa: E402
 )
 from umagic.sources.netkeiba import PostPositionsNotDrawn, parse_shutuba  # noqa: E402
 from umagic.market_snapshot import fetch_snapshot  # noqa: E402
+from umagic.track_measure import course_of, fetch_track_measure  # noqa: E402
 from umagic.race_context import (  # noqa: E402
     compute_data_health,
     fetch_horse_rows,
@@ -54,18 +57,20 @@ from umagic.race_context import (  # noqa: E402
 
 PREDICTION_CACHE_DIR = ROOT / "data" / "prediction_cache"
 UA = "umagic-research/1.0 (contact: ricky.big.h@gmail.com)"
+# 血統が空の出走馬を取る時間の上限（1頭5秒なので、18頭で最大90秒）。`D-215`
+PEDIGREE_BUDGET_SEC = 150.0
 
 
-def _fetch_shutuba(race_id: str):
-    fetcher = LocalCacheFetcher(cache_dir=ROOT / "data" / "cache", user_agent=UA, min_interval=5.0)
+def _fetch_shutuba(race_id: str, fetcher: LocalCacheFetcher):
     url = f"https://race.netkeiba.com/race/shutuba.html?race_id={race_id}"
     page = fetcher.get(url, source="netkeiba_jra", page_kind="shutuba", source_key=race_id)
     return parse_shutuba(page)
 
 
 def run(race_id: str) -> dict:
+    fetcher = LocalCacheFetcher(cache_dir=ROOT / "data" / "cache", user_agent=UA, min_interval=5.0)
     try:
-        shutuba = _fetch_shutuba(race_id)
+        shutuba = _fetch_shutuba(race_id, fetcher)
     except RobotsDisallowed as e:
         return {"race_id": race_id, "error": f"robots.txt拒否: {e}"}
     except PostPositionsNotDrawn as e:
@@ -92,9 +97,18 @@ def run(race_id: str) -> dict:
         result["error"] = f"推論キャッシュがありません: {meta_path}"
         return result
 
+    # 血統が空の馬（2025年以降にデビューした馬は、`fetch_pedigree.py` が届くまで空）を、
+    # 予測の直前に補う。本番DBは書き換えず、重ねたビュー上で上書きする（`D-215`）
+    try:
+        pedigree, pedigree_fill = pedigree_for_entries(
+            fetcher, inference.PROD_DB_PATH, shutuba, time_budget_sec=PEDIGREE_BUDGET_SEC)
+    except Exception as e:  # noqa: BLE001
+        pedigree, pedigree_fill = {}, {"error": f"{type(e).__name__}: {e}"}
+    result["pedigree_fill"] = pedigree_fill
+
     conn = duckdb.connect(":memory:")
     try:
-        rid = build_overlay(conn, shutuba)
+        rid = build_overlay(conn, shutuba, pedigree=pedigree)
     except ValueError as e:
         conn.close()
         result["error"] = f"重ね合わせ失敗（既に結果確定済みの可能性）: {e}"
@@ -183,6 +197,13 @@ def _live_context(race_id: str, shutuba, target_date, health: dict, win_prob: di
     except Exception as e:  # noqa: BLE001
         errors.append({"market_snapshot": f"{type(e).__name__}: {e}"})
 
+    # JRA公式の含水率・クッション値（`D-216`）。当日の馬場傾向をWeb検索で探す代わりに使う
+    track = None
+    try:
+        track = fetch_track_measure(fetcher, course_of(race_id), target_date=target_date)
+    except Exception as e:  # noqa: BLE001
+        errors.append({"track_measure": f"{type(e).__name__}: {e}"})
+
     training: dict = {}
     try:
         training = fetch_training(fetcher, race_id)
@@ -204,7 +225,8 @@ def _live_context(race_id: str, shutuba, target_date, health: dict, win_prob: di
         form.append({"number": e["number"], "horse_name": e["horse_name"],
                      **summarize_horse_form(rows, target_date, last, db_n_starts=db_n.get(e["number"], 0)),
                      "training": training.get(e["number"])})
-    return {"market_snapshot": market, "horse_form": form, "live_context_errors": errors}
+    return {"market_snapshot": market, "track_measure": track, "horse_form": form,
+            "live_context_errors": errors}
 
 
 if __name__ == "__main__":

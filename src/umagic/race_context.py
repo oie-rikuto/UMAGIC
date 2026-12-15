@@ -224,6 +224,17 @@ def compute_data_health(
         })
     days_behind = (target_date - db_latest).days if db_latest else None
     zero = [h["number"] for h in per_horse if h["n_prior_starts"] == 0]
+    # 血統（父・母父）が空の馬。モデルは `sire_id`/`damsire_id` と種牡馬の条件別成績を使うので、
+    # 空のままだと2歳・3歳の勝率は血統の情報なしで出る（`Q-052`・`D-215`）
+    pedigree_missing = [
+        int(n) for (n,) in conn.execute(
+            """
+            SELECT t.number FROM runners t JOIN horses h ON h.horse_id = t.horse_id
+            WHERE t.race_id = ? AND h.sire_id IS NULL ORDER BY t.number
+            """,
+            [race_id],
+        ).fetchall()
+    ]
     return {
         "db_latest_race_date": str(db_latest) if db_latest else None,
         "db_days_behind": days_behind,
@@ -232,9 +243,11 @@ def compute_data_health(
         "zero_history_non_debut_age_numbers": [
             h["number"] for h in per_horse if h["n_prior_starts"] == 0 and (h["age"] or 0) >= 3
         ],
+        "pedigree_missing_numbers": pedigree_missing,
         "horses": per_horse,
         "note": ("履歴ゼロは、デビュー前の馬なら正常。3歳以上でゼロの馬は、地方・海外の経験馬か取り込み漏れ。"
-                 "db_stale が真のときは、直近の週末の結果がDBに入っておらず、全馬の履歴が古い"),
+                 "db_stale が真のときは、直近の週末の結果がDBに入っておらず、全馬の履歴が古い。"
+                 "pedigree_missing_numbers の馬は血統（父・母父）を取れておらず、勝率は血統の情報なしで出ている"),
     }
 
 

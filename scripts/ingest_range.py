@@ -117,6 +117,22 @@ def main() -> int:
               f"馬が name: の代用キーの行が{n_name}行。結果ページの表記が変わった可能性が高い"
               "（D-212）。このDBを学習・予測に使わないこと", flush=True)
         return 1
+
+    # 血統は取り込みでは入らない。新しい馬が増えたぶん、別スクリプトで補う（`D-215`）。
+    # 空のまま学習・予測に使うと、2歳・3歳は血統の情報なしになる。終了コードには影響させない
+    n_ped = conn.execute(
+        """
+        SELECT COUNT(DISTINCT ru.horse_id)
+        FROM runners ru JOIN races r USING (race_id) JOIN horses h USING (horse_id)
+        WHERE r.date BETWEEN ? AND ? AND h.sire_id IS NULL
+        """,
+        [args.date_from, args.date_to],
+    ).fetchone()[0]
+    if n_ped:
+        print(f"\n[血統] 取り込んだ期間に、血統が未取得の馬が{n_ped}頭。次を実行すること"
+              "（学習・予測の前に。取り込みのたびに必要）:\n"
+              "  uv run python scripts/fetch_pedigree.py --db data/umagic.duckdb --order recent",
+              flush=True)
     return report.exit_code
 
 

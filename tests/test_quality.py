@@ -387,3 +387,15 @@ def test_horse_name_keyed_warn_counts_name_prefixed_keys(conn):
     report = run_quality_checks(conn)
     w = report.warns["horse_name_keyed"]
     assert (w.num, w.den) == (1, 4)
+
+
+def test_pedigree_missing_warn_counts_runner_rows_without_sire(conn):
+    """父が空の馬の出走行を数える（`D-215`）。`_clean_race` の馬は血統を持たないので4行とも空。"""
+    _clean_race(conn)
+    report = run_quality_checks(conn)
+    w = report.warns["pedigree_missing"]
+    assert (w.num, w.den) == (4, 4)
+    conn.execute("UPDATE horses SET sire_id = 99 WHERE horse_id = 1")
+    w = run_quality_checks(conn).warns["pedigree_missing"]
+    assert (w.num, w.den) == (3, 4)
+    assert report.n_fail == 0

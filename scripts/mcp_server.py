@@ -26,6 +26,8 @@
                        走の検出（`D-214`）。レースのたびに呼ぶ
     market_snapshot   単勝・複勝・ワイドのオッズを取得時刻つきで返す（`D-214`）。
                        `log_prediction` に渡して、記録した時刻のオッズを残す
+    track_measure     JRA公式の含水率・クッション値を、測定時刻つきで返す（`D-216`）。
+                       当日の馬場傾向をWeb検索で探す代わりに使う
     lookup_doc        `D-xxx`/`Q-xxx`/`R-xxx`/`F-xxx` の全文を1件返す
                        （それぞれ `decisions.md`/`open-questions.md`/
                        `requirements.md`/`domain-knowledge.md`）
@@ -61,7 +63,9 @@ from mcp.server.mcpserver import MCPServer
 from umagic.cache import LocalCacheFetcher, RobotsDisallowed
 from umagic.harville import SUPPORTED_BET_TYPES as HARVILLE_BET_TYPES
 from umagic.harville import top_combos
+from umagic import inference
 from umagic.inference import build_overlay
+from umagic.pedigree import pedigree_for_entries
 from umagic.production_model import (
     CACHE_META_FILENAME,
     explain_with_cache,
@@ -77,6 +81,7 @@ from umagic.prediction_log import (
     score_predictions,
 )
 from umagic.market_snapshot import fetch_snapshot
+from umagic.track_measure import course_of, fetch_track_measure
 from umagic.race_context import (
     compute_data_health,
     fetch_horse_rows,
@@ -180,7 +185,7 @@ def predict_race(race_id: str) -> dict:
 
     conn = duckdb.connect(":memory:")
     try:
-        rid = build_overlay(conn, shutuba)
+        rid, pedigree_fill = _build_overlay_with_pedigree(conn, shutuba)
     except ValueError as e:  # D-184 の重複ガード。生の例外にせず理由を返す
         conn.close()
         return {"error": str(e),
@@ -220,6 +225,9 @@ def predict_race(race_id: str) -> dict:
         ],
         # `D-214`: モデルが見ている履歴の健全性。履歴が短い・古い馬の勝率は割り引いて読む
         "data_health": health,
+        # `D-215`: DBに血統が無かった馬の血統を、予測の直前に取って補った結果。`remaining_numbers` が
+        # 空でなければ時間切れで、同じ引数でもう一度呼ぶと続きを取る（`data_health.pedigree_missing_numbers` が残りの馬）
+        "pedigree_fill": pedigree_fill,
         "caveat": "市場（単勝オッズ）に対する優位は未実証（D-119〜D-180）。賭けの根拠にしないこと。",
     }
 
@@ -241,6 +249,22 @@ def _live_fetcher() -> LocalCacheFetcher:
         _live_fetcher_instance = LocalCacheFetcher(
             cache_dir=ROOT / "data" / "cache", user_agent=UA, min_interval=5.0)
     return _live_fetcher_instance
+
+
+# 血統が空の出走馬を、予測の直前に取る時間の上限。ツールの呼び出しが長すぎて切られないよう、
+# 1頭5秒（`D-014`）で8頭ぶん。取り切れなければ `pedigree_fill.remaining_numbers` に残り、
+# 取得済みのページはキャッシュされるので、同じ引数で呼び直すと続きから進む（`D-215`）
+_PEDIGREE_BUDGET_SEC = 40.0
+
+
+def _build_overlay_with_pedigree(conn, shutuba) -> tuple[int, dict]:
+    """`build_overlay` の前に、DBに血統が無い出走馬の血統を取って重ねる。取得に失敗しても予測は続ける。"""
+    try:
+        pedigree, fill = pedigree_for_entries(
+            _live_fetcher(), inference.PROD_DB_PATH, shutuba, time_budget_sec=_PEDIGREE_BUDGET_SEC)
+    except Exception as e:  # noqa: BLE001
+        pedigree, fill = {}, {"error": f"{type(e).__name__}: {e}"}
+    return build_overlay(conn, shutuba, pedigree=pedigree), fill
 
 
 def _horse_rows(horse_key: str) -> list[dict]:
@@ -358,6 +382,32 @@ def market_snapshot(race_id: str, model_probs: dict | None = None) -> dict:
 
 
 @server.tool()
+def track_measure(race_id: str, date: str | None = None) -> dict:
+    """そのレースの開催場の、**JRA公式の含水率・クッション値**を測定時刻つきで返す（`D-216`）。
+
+    馬場状態（良・稍重…）の4段階より細かい。金曜午前・土日早朝の測定が日付ごとに並び、前日からの
+    変化（雨・散水・コース替わり）が読める。クッション値は芝のみで、12以上が硬め・8-10が標準・
+    7未満が軟らかい。含水率は芝・ダートそれぞれ、ゴール前と4コーナー（%）。`date`（YYYY-MM-DD、
+    省略可）を渡すと、その日の測定を `target_day` に取り出す（朝の測定が入る前は `None`）。
+    **公開情報で市場も見ている**——馬場を読む材料であって、優位の根拠にはならない（`D-119`）。
+
+    断片は直近の開催週ぶんだけ。**返った辞書は `log_prediction` の `track_measure` に渡せる。**
+    2ページを取るので約10秒。
+    """
+    from datetime import date as _date
+    try:
+        course = course_of(race_id)
+        target = _date.fromisoformat(date) if date else None
+        return fetch_track_measure(_live_fetcher(), course, target_date=target)
+    except ValueError as e:
+        return {"error": str(e)}
+    except RobotsDisallowed as e:
+        return {"error": f"robots.txtにより取得が禁止されています: {e}"}
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"馬場情報の取得に失敗しました（{type(e).__name__}）: {e}"}
+
+
+@server.tool()
 def suggest_exotic_bets(race_id: str, bet_type: str, top_n: int = 5) -> dict:
     """`馬連`/`馬単`/`ワイド`/`3連複`/`3連単`の組み合わせを、`predict_race`の
     単勝勝率からHarville近似で概算し、確率上位`top_n`件を返す（`D-202`）。
@@ -392,7 +442,7 @@ def suggest_exotic_bets(race_id: str, bet_type: str, top_n: int = 5) -> dict:
     conn = duckdb.connect(":memory:")
     try:
         try:
-            rid = build_overlay(conn, shutuba)
+            rid, _ = _build_overlay_with_pedigree(conn, shutuba)
         except ValueError as e:  # D-184 の重複ガード
             return {"error": str(e),
                     "hint": "既に結果が確定しているレースです。過去レースの成績は "
@@ -455,7 +505,7 @@ def explain_race(race_id: str, top_k: int = 6) -> dict:
     conn = duckdb.connect(":memory:")
     try:
         try:
-            rid = build_overlay(conn, shutuba)
+            rid, _ = _build_overlay_with_pedigree(conn, shutuba)
         except ValueError as e:  # D-184 の重複ガード。生の例外にせず理由を返す
             return {"error": str(e),
                     "hint": "既に結果が確定しているレースです。過去レースの成績は "
@@ -564,6 +614,7 @@ def log_prediction(
     race_id: str, picks: list[dict], agent: str = "selector-v1",
     confidence: str = "", reasoning: str = "", model_probs: dict | None = None,
     market_snapshot: dict | None = None, data_health: dict | None = None,
+    track_measure: dict | None = None,
 ) -> dict:
     """**発走前に**予想を記録する（`D-195`）。後で採点するために使う。
 
@@ -583,6 +634,8 @@ def log_prediction(
     戻り値の `data_health`）は、渡すとそのまま記録に残る（`D-214`）。**記録した時刻のオッズと
     履歴の健全性が残る**ので、複勝・ワイドの発走直前オッズが蓄積され（`Q-018`）、後から
     「履歴が欠けた状態の予測」と「そろった状態の予測」を分けて読める（`D-212`）。
+    `track_measure`（`track_measure` ツールの戻り値）も同じく、記録した時点の含水率・クッション値を
+    残す（`D-216`）。
 
     **記録しただけでは何も検証されない。** `score_predictions` で採点でき
     るのは結果が確定してからで、`D-008` の規律上、意味のある結論には
@@ -624,6 +677,7 @@ def log_prediction(
             model_probs={str(k): float(v) for k, v in (model_probs or {}).items()},
             weight_confirmed=weight_confirmed,
             market_snapshot=market_snapshot, data_health=data_health,
+            track_measure=track_measure,
         )
         append_prediction(record, log_path=ROOT / DEFAULT_LOG_PATH, conn=conn)
     except ValueError as e:
