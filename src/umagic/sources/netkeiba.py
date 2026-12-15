@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from datetime import date, datetime, timezone
 
 from umagic.sources.base import Fetcher, PageKind, ParsedRace, ParsedShutuba, RawPage, RejectedRow
@@ -244,6 +245,7 @@ def _parse_header(text: str, race_id: int) -> dict:
 # 保存済み3,606ページで下記の語彙に閉じることを確認した（2026-08-17）。
 _RACE_CLASSES = ("新馬", "未勝利", "1勝クラス", "2勝クラス", "3勝クラス", "オープン")
 _WEIGHT_RULES = ("馬齢", "定量", "別定", "ハンデ")
+_OLD_CLASS_NAMES = {"500万下": "1勝クラス", "1000万下": "2勝クラス", "1600万下": "3勝クラス"}
 # `Q-047` 段階②: 「n回<会場名>m日目」の会場名を第2群として捕捉する。JRA・NAR
 # 共通の書式（`D-176`）。当初は会場名を捕捉していなかったが、`course` の一次情報源
 # （`class="active"` リンク）がNARページでは別の値（レース番号タブ）を拾ってしまう
@@ -304,6 +306,14 @@ def _parse_smalltxt(
     # 条件部（第3トークン以降）。年齢条件が前置されるので部分一致で探す
     cond = " ".join(parts[2:])
     race_class = next((c for c in _RACE_CLASSES if c in cond), None)
+    if race_class is None:
+        # 2026-09-05〜09-06の結果ページは、条件部だけが旧称（全角数字の「５００万下」）で
+        # 出ていた。見出し（`h1`）は新称（「1勝クラス」）のままで、`D-212` の調査中に30
+        # レースが `race_class` 欠損になっていることで見つかった
+        race_class = next(
+            (_OLD_CLASS_NAMES[k] for k in _OLD_CLASS_NAMES if k in unicodedata.normalize("NFKC", cond)),
+            None,
+        )
     weight_rule = next((w for w in _WEIGHT_RULES if w in cond), None)
 
     # 条件部があるのにクラスが取れない場合だけ失敗として扱う
