@@ -22,6 +22,10 @@
                        のレースは拒否する
     score_agent       記録済みの予想を採点する（`D-195`。信頼区間つき）
     list_logged_predictions  記録の一覧
+    horse_form        出走馬の全走成績（地方・海外を含む）と調教評価、モデルが見ていない
+                       走の検出（`D-214`）。レースのたびに呼ぶ
+    market_snapshot   単勝・複勝・ワイドのオッズを取得時刻つきで返す（`D-214`）。
+                       `log_prediction` に渡して、記録した時刻のオッズを残す
     lookup_doc        `D-xxx`/`Q-xxx`/`R-xxx`/`F-xxx` の全文を1件返す
                        （それぞれ `decisions.md`/`open-questions.md`/
                        `requirements.md`/`domain-knowledge.md`）
@@ -71,6 +75,14 @@ from umagic.prediction_log import (
     list_predictions,
     now_iso,
     score_predictions,
+)
+from umagic.market_snapshot import fetch_snapshot
+from umagic.race_context import (
+    compute_data_health,
+    fetch_horse_rows,
+    fetch_training,
+    parse_iso,
+    summarize_horse_form,
 )
 from umagic.sources.netkeiba import PostPositionsNotDrawn, parse_shutuba
 
@@ -192,6 +204,7 @@ def predict_race(race_id: str) -> dict:
         .select(["number", "horse_name", "win_prob"])
         .sort("win_prob", descending=True)
     )
+    health = compute_data_health(conn, rid, target_date)
     conn.close()
 
     return {
@@ -205,8 +218,143 @@ def predict_race(race_id: str) -> dict:
             {"number": r["number"], "horse_name": r["horse_name"], "win_prob": round(r["win_prob"], 4)}
             for r in result.iter_rows(named=True)
         ],
+        # `D-214`: モデルが見ている履歴の健全性。履歴が短い・古い馬の勝率は割り引いて読む
+        "data_health": health,
         "caveat": "市場（単勝オッズ）に対する優位は未実証（D-119〜D-180）。賭けの根拠にしないこと。",
     }
+
+
+# --- 出走馬の補助情報（`D-214`）-------------------------------------------------
+#
+# ネットワークの取得は、プロセスで1つの `LocalCacheFetcher` を共有する。インスタンスごとに
+# 持つと、ツールの呼び出しをまたいで5秒の間隔（`D-014` 条件2）が守られない。
+# 馬ページ・調教ページ・オッズは、レースのたびに変わるので `bypass_cache=True`（読み書きしない）。
+
+_live_fetcher_instance: LocalCacheFetcher | None = None
+_form_memory: dict[str, tuple[float, list[dict]]] = {}  # 馬のID → (取得時刻, 成績表の行)
+_FORM_TTL_SEC = 900.0
+
+
+def _live_fetcher() -> LocalCacheFetcher:
+    global _live_fetcher_instance
+    if _live_fetcher_instance is None:
+        _live_fetcher_instance = LocalCacheFetcher(
+            cache_dir=ROOT / "data" / "cache", user_agent=UA, min_interval=5.0)
+    return _live_fetcher_instance
+
+
+def _horse_rows(horse_key: str) -> list[dict]:
+    """馬ページの成績表。同じプロセスで15分以内なら取り直さない。"""
+    import time
+    hit = _form_memory.get(horse_key)
+    if hit and time.monotonic() - hit[0] < _FORM_TTL_SEC:
+        return hit[1]
+    rows = fetch_horse_rows(_live_fetcher(), horse_key)
+    _form_memory[horse_key] = (time.monotonic(), rows)
+    return rows
+
+
+@server.tool()
+def horse_form(race_id: str, numbers: list[int] | None = None, last_n: int = 5,
+               time_budget_sec: float = 45.0) -> dict:
+    """出走馬ごとの**全走成績（地方・海外を含む）**と、調教の評価を返す（`D-214`）。
+
+    UMAGICのDBはJRAの走しか持たない。地方交流重賞を勝ち続けてきた馬も、海外帰りの馬も、
+    モデルからは「履歴が少ない・古い馬」に見える（チャンピオンズCを勝ったミッキーファイトが
+    その例）。このツールは netkeiba の馬ページ（`/horse/result/<id>/`）から、馬ごとに
+    直近`last_n`走と次の項目を返す。**レースのたびに呼ぶこと。**
+
+    - `n_non_jra_12m` / `non_jra_12m_wins`: 直近12か月の地方・海外の走と勝ち数
+    - `stakes_wins_24m`: 直近24か月の重賞勝ち（地方交流を含む）
+    - `jra_starts_missing_from_db`: 馬ページにあるJRAの走で、UMAGICのDBの最終出走日より後のもの。
+      **ここに走があるなら、モデルが見ていない走がある**（取り込み漏れか、取り込みの遅れ）
+    - `training`: 調教ページの評価（一言とA〜Dの記号）。追い切りの時計は取れない
+
+    1頭5秒の間隔（`D-014`）を守るため、16頭で約80秒かかる。ツールの呼び出しが長すぎて切られる
+    のを避けるため、`time_budget_sec`（既定45秒）を使い切ったら、そこで止めて
+    `remaining_numbers` を返す。**`remaining_numbers` が空になるまで、同じ引数で繰り返し呼ぶ**
+    （取得済みの馬は15分間は取り直さない）。`numbers` で馬番を絞ることもできる。
+    """
+    import time
+    shutuba = _fetch_shutuba_safe(race_id)
+    if isinstance(shutuba, dict):
+        return shutuba
+    target_date = shutuba.race["date"]
+
+    conn = duckdb.connect(":memory:")
+    try:
+        rid = build_overlay(conn, shutuba)
+        health = compute_data_health(conn, rid, target_date)
+    except ValueError as e:
+        conn.close()
+        return {"error": str(e), "hint": "既に結果が確定しているレースです。"}
+    conn.close()
+    db_last = {h["number"]: h["last_start_date"] for h in health["horses"]}
+    db_n = {h["number"]: h["n_prior_starts"] for h in health["horses"]}
+
+    entries = [e for e in shutuba.entries if numbers is None or e["number"] in numbers]
+    started = time.monotonic()
+    horses, remaining, errors = [], [], []
+    for e in entries:
+        key = e.get("horse_source_key")
+        if not key:
+            errors.append({"number": e["number"], "error": "netkeibaのIDが無い馬（海外調教馬など）"})
+            continue
+        fresh = key not in _form_memory or time.monotonic() - _form_memory[key][0] >= _FORM_TTL_SEC
+        if fresh and time.monotonic() - started > time_budget_sec:
+            remaining.append(e["number"])
+            continue
+        try:
+            rows = _horse_rows(key)
+        except RobotsDisallowed as ex:
+            return {"error": f"robots.txtにより取得が禁止されています: {ex}"}
+        except Exception as ex:  # noqa: BLE001
+            errors.append({"number": e["number"], "error": f"{type(ex).__name__}: {ex}"})
+            continue
+        last = parse_iso(db_last[e["number"]]) if db_last.get(e["number"]) else None
+        horses.append({"number": e["number"], "horse_name": e["horse_name"],
+                       **summarize_horse_form(rows, target_date, last, last_n, db_n.get(e["number"], 0))})
+
+    training: dict[int, dict] = {}
+    try:
+        training = fetch_training(_live_fetcher(), race_id)
+    except Exception as ex:  # noqa: BLE001 — 調教が取れなくても全走成績は返す
+        errors.append({"training": f"{type(ex).__name__}: {ex}"})
+    for h in horses:
+        h["training"] = training.get(h["number"])
+
+    return {
+        "race_id": int(race_id), "target_date": str(target_date),
+        "horses": horses, "remaining_numbers": remaining, "errors": errors,
+        "caveat": ("全走成績は公開情報で、市場はほぼ織り込んでいる。モデルが見ていない走を補うための"
+                   "ものであり、これだけで優位は生まれない。"),
+    }
+
+
+@server.tool()
+def market_snapshot(race_id: str, model_probs: dict | None = None) -> dict:
+    """発走前の**単勝・複勝・ワイドのオッズ**を、取得時刻つきで1つにまとめて返す（`D-214`）。
+
+    Yahoo!スポーツ競馬のオッズページ（中間オッズ。締切までに動く）から、馬ごとの単勝・複勝（幅）、
+    市場確率 `normalize(1/単勝オッズ)`、ワイドの全組み合わせを返す。`model_probs`（馬番→勝率、
+    `predict_race` の値）を渡すと、馬ごとに比（モデル÷市場）も付く。
+
+    **返った辞書をそのまま `log_prediction` の `market_snapshot` に渡すこと。** 記録した時刻の
+    オッズが残り、複勝・ワイドの発走直前オッズが蓄積される（`Q-018`）。2ページを取るので約10秒。
+    """
+    try:
+        snap = fetch_snapshot(
+            _live_fetcher(), race_id,
+            model_probs={int(k): float(v) for k, v in model_probs.items()} if model_probs else None)
+    except RobotsDisallowed as e:
+        return {"error": f"robots.txtにより取得が禁止されています: {e}"}
+    except ValueError as e:
+        return {"error": str(e)}
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"オッズの取得に失敗しました（{type(e).__name__}）: {e}"}
+    if not snap["horses"]:
+        return {"error": "オッズが取得できませんでした（未公開、またはページ構造の想定外）"}
+    return snap
 
 
 @server.tool()
@@ -415,6 +563,7 @@ def query_history(sql: str, max_rows: int = 200) -> dict:
 def log_prediction(
     race_id: str, picks: list[dict], agent: str = "selector-v1",
     confidence: str = "", reasoning: str = "", model_probs: dict | None = None,
+    market_snapshot: dict | None = None, data_health: dict | None = None,
 ) -> dict:
     """**発走前に**予想を記録する（`D-195`）。後で採点するために使う。
 
@@ -429,6 +578,11 @@ def log_prediction(
 
     `agent` は構成の名前。異なる方針のエージェントを比較したいときに分ける。
     `confidence` は自己申告の確信度（`"高"`/`"中"`/`"低"` など）。
+
+    `market_snapshot`（`market_snapshot` ツールの戻り値）と `data_health`（`predict_race` の
+    戻り値の `data_health`）は、渡すとそのまま記録に残る（`D-214`）。**記録した時刻のオッズと
+    履歴の健全性が残る**ので、複勝・ワイドの発走直前オッズが蓄積され（`Q-018`）、後から
+    「履歴が欠けた状態の予測」と「そろった状態の予測」を分けて読める（`D-212`）。
 
     **記録しただけでは何も検証されない。** `score_predictions` で採点でき
     るのは結果が確定してからで、`D-008` の規律上、意味のある結論には
@@ -469,6 +623,7 @@ def log_prediction(
             confidence=confidence, reasoning=reasoning,
             model_probs={str(k): float(v) for k, v in (model_probs or {}).items()},
             weight_confirmed=weight_confirmed,
+            market_snapshot=market_snapshot, data_health=data_health,
         )
         append_prediction(record, log_path=ROOT / DEFAULT_LOG_PATH, conn=conn)
     except ValueError as e:

@@ -43,6 +43,14 @@ from umagic.production_model import (  # noqa: E402
     predict_with_cache,
 )
 from umagic.sources.netkeiba import PostPositionsNotDrawn, parse_shutuba  # noqa: E402
+from umagic.market_snapshot import fetch_snapshot  # noqa: E402
+from umagic.race_context import (  # noqa: E402
+    compute_data_health,
+    fetch_horse_rows,
+    fetch_training,
+    parse_iso,
+    summarize_horse_form,
+)
 
 PREDICTION_CACHE_DIR = ROOT / "data" / "prediction_cache"
 UA = "umagic-research/1.0 (contact: ricky.big.h@gmail.com)"
@@ -114,6 +122,7 @@ def run(race_id: str) -> dict:
         .sort("win_prob", descending=True)
     )
     contrib_joined = contrib.join(numbers, on="horse_id", how="inner").join(entry_names, on="number", how="left")
+    health = compute_data_health(conn, rid, target_date)
     conn.close()
 
     win_prob = {int(r["number"]): float(r["win_prob"]) for r in joined.iter_rows(named=True)}
@@ -142,12 +151,60 @@ def run(race_id: str) -> dict:
             for n, p in sorted(win_prob.items(), key=lambda kv: -kv[1])
         ],
         "harville_combos": combos,
-        "caveat": "単勝オッズは静的HTMLに含まれないため未計算。市場との乖離を使う"
-                  "判断はこの出力を受け取った側がWeb検索でオッズを補うこと。"
-                  "drivers（explain_race相当）はスコアのスケールで、レース内の"
+        # `D-214`: モデルが見ている履歴の健全性。履歴が短い・古い馬の勝率は割り引いて読む
+        "data_health": health,
+        "caveat": "drivers（explain_race相当）はスコアのスケールで、レース内の"
                   "相対比較にのみ意味がある（確率への直接の寄与ではない）。",
     })
+    result.update(_live_context(race_id, shutuba, target_date, health, win_prob))
     return result
+
+
+def _live_context(race_id: str, shutuba, target_date, health: dict, win_prob: dict[int, float]) -> dict:
+    """馬ごとの全走成績・調教評価・発走前オッズ（`D-214`）。
+
+    16頭で約90秒かかる（1ページ5秒の間隔、`D-014`）。**報告済みのフラグがあるレースでは
+    取らない**——Cronは15分おきに何度もこのスクリプトを呼ぶので、報告後に毎回取り直さない
+    ようにするため。取得に失敗した部分は、理由を残して続ける。
+    """
+    if (ROOT / "data" / f"auto_predict_reported_{race_id}.flag").exists():
+        return {"live_context": "skipped_already_reported"}
+    fetcher = LocalCacheFetcher(cache_dir=ROOT / "data" / "cache", user_agent=UA, min_interval=5.0)
+    errors: list[dict] = []
+    db_last = {h["number"]: h["last_start_date"] for h in health["horses"]}
+    db_n = {h["number"]: h["n_prior_starts"] for h in health["horses"]}
+
+    market = None
+    try:
+        market = fetch_snapshot(fetcher, race_id, model_probs=win_prob)
+        if not market["horses"]:
+            errors.append({"market_snapshot": "オッズが取得できなかった（未公開、またはページ構造の想定外）"})
+            market = None
+    except Exception as e:  # noqa: BLE001
+        errors.append({"market_snapshot": f"{type(e).__name__}: {e}"})
+
+    training: dict = {}
+    try:
+        training = fetch_training(fetcher, race_id)
+    except Exception as e:  # noqa: BLE001
+        errors.append({"training": f"{type(e).__name__}: {e}"})
+
+    form = []
+    for e in shutuba.entries:
+        key = e.get("horse_source_key")
+        if not key:
+            errors.append({"number": e["number"], "horse_form": "netkeibaのIDが無い馬（海外調教馬など）"})
+            continue
+        try:
+            rows = fetch_horse_rows(fetcher, key)
+        except Exception as ex:  # noqa: BLE001
+            errors.append({"number": e["number"], "horse_form": f"{type(ex).__name__}: {ex}"})
+            continue
+        last = parse_iso(db_last[e["number"]]) if db_last.get(e["number"]) else None
+        form.append({"number": e["number"], "horse_name": e["horse_name"],
+                     **summarize_horse_form(rows, target_date, last, db_n_starts=db_n.get(e["number"], 0)),
+                     "training": training.get(e["number"])})
+    return {"market_snapshot": market, "horse_form": form, "live_context_errors": errors}
 
 
 if __name__ == "__main__":

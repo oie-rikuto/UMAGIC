@@ -78,9 +78,14 @@ class PredictionRecord:
     # 判定する——`selector-v1`が馬体重発表前に記録した実例（9/5、理由欄
     # には正直に書かれていたが記録自体は防がれなかった）を受けて追加した
     weight_confirmed: bool | None = None
+    # 記録した時刻のオッズ（`market_snapshot`、`D-214`）と、履歴の健全性（`data_health`）。
+    # 複勝・ワイドの発走直前オッズは過去分が取れない（`Q-018`）ので、記録のたびに貯める。
+    # 無いとき（旧記録・渡されなかったとき）は `None` で、JSONにも出さない
+    market_snapshot: dict | None = None
+    data_health: dict | None = None
 
     def to_json(self) -> str:
-        return json.dumps({
+        d = {
             "race_id": self.race_id, "race_date": self.race_date,
             "logged_at": self.logged_at, "agent": self.agent,
             "confidence": self.confidence, "reasoning": self.reasoning,
@@ -91,7 +96,12 @@ class PredictionRecord:
                  "stake": p.stake, "note": p.note}
                 for p in self.picks
             ],
-        }, ensure_ascii=False)
+        }
+        if self.market_snapshot is not None:
+            d["market_snapshot"] = self.market_snapshot
+        if self.data_health is not None:
+            d["data_health"] = self.data_health
+        return json.dumps(d, ensure_ascii=False)
 
 
 def _load_raw(log_path: Path) -> list[dict]:

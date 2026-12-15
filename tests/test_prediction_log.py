@@ -4,6 +4,8 @@
 （信頼区間つきの回収率）が守られることを確認する。
 """
 
+import json
+
 import duckdb
 import pytest
 
@@ -140,3 +142,28 @@ def test_weight_confirmed_true_produces_no_warning(settled_conn, tmp_path):
     append_prediction(rec, log_path=log)
     out = score_predictions(settled_conn, log_path=log)
     assert "warning" not in out
+
+
+# --- D-214: 記録時点のオッズと履歴の健全性 ---------------------------------------
+
+def test_market_snapshot_and_data_health_are_stored_and_do_not_break_listing(settled_conn, tmp_path):
+    """渡した `market_snapshot` と `data_health` はそのまま記録に残り、一覧・採点を壊さない。"""
+    log = tmp_path / "log.jsonl"
+    snap = {"fetched_at": "2026-12-27T14:40:00+09:00", "horses": [{"number": 3, "win_odds": 4.0}]}
+    health = {"db_stale": False, "zero_history_numbers": []}
+    rec = PredictionRecord(
+        race_id=1, race_date="2026-09-05", logged_at=now_iso(), agent="selector-v1",
+        picks=[Pick(bet_type="複勝", horse_numbers=[3])], market_snapshot=snap, data_health=health,
+    )
+    append_prediction(rec, log_path=log)
+    stored = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
+    assert stored["market_snapshot"] == snap and stored["data_health"] == health
+    # 旧記録（2項目が無い行）と混ざっていても、一覧と採点が動く
+    append_prediction(_record(race_id=2), log_path=log)
+    assert list_predictions(log_path=log).height == 2
+    assert score_predictions(settled_conn, log_path=log)["n_races_logged"] == 2
+
+
+def test_record_without_new_fields_keeps_the_old_json_shape():
+    d = json.loads(_record().to_json())
+    assert "market_snapshot" not in d and "data_health" not in d
