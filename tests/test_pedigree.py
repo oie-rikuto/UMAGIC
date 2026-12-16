@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import http.client
 from datetime import date, datetime, timezone
 
 import duckdb
@@ -18,6 +19,7 @@ from umagic.pedigree import (
     PedigreeResult,
     apply_results,
     connect_with_retry,
+    fetch_one,
     fetch_pedigree_for_keys,
     keys_without_pedigree,
     pedigree_for_entries,
@@ -135,6 +137,24 @@ def test_fetch_pedigree_for_keys_found_and_failed():
     found, remaining, errors = fetch_pedigree_for_keys(f, ["A", "B"])
     assert found == {"A": {"sire_key": "SA", "dam_key": "DA", "damsire_key": "XA"}}
     assert remaining == [] and list(errors) == ["B"]
+
+
+class _RaisingFetcher:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def get(self, *a, **k):
+        raise self.exc
+
+
+@pytest.mark.parametrize("exc", [
+    http.client.IncompleteRead(b"x" * 100),      # chunk途中の切断。OSErrorではない
+    http.client.RemoteDisconnected("closed"),
+    TimeoutError("The read operation timed out"),
+])
+def test_fetch_one_turns_network_errors_into_http_error(exc):
+    res = fetch_one(_RaisingFetcher(exc), 1, "K1")
+    assert res.outcome == "http_error" and type(exc).__name__ in res.detail
 
 
 def test_fetch_pedigree_for_keys_stops_at_budget_and_resumes():

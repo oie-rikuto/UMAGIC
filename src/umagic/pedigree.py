@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import http.client
 import time
 import urllib.error
 from dataclasses import dataclass
@@ -110,8 +111,12 @@ def fetch_one(fetcher, horse_id: int, key: str) -> PedigreeResult:
         page = fetcher.get(url, source=SOURCE, page_kind="horse_ped", source_key=key)
     except RobotsDisallowed:
         raise
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as e:
-        return PedigreeResult(horse_id, key, "http_error", datetime.now(timezone.utc), detail=str(e))
+    # `IncompleteRead`（chunk途中で切断）は `OSError` ではなく `http.client.HTTPException` の系統。
+    # 7,600頭目で素通りして、13時間のバックフィルが落ちた（`D-215`）
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError,
+            http.client.HTTPException) as e:
+        return PedigreeResult(horse_id, key, "http_error", datetime.now(timezone.utc),
+                              detail=f"{type(e).__name__}: {e}")
     try:
         ped = parse_pedigree(page)
     except Exception as e:  # noqa: BLE001
