@@ -6,8 +6,9 @@
 
 **記録は発走前でなければ意味がない。** 結果を見た後に「こう買っていれば」
 と書けるなら検証にならない（`D-187` が in-sample 予測で示したのと同じ
-罠）。`append_prediction()` は対象レースの結果が本番DBに既に存在する場合
-を拒否する（`inference.build_overlay()` の `D-184` ガードと同じ考え方）。
+罠）。`append_prediction()` は、発走時刻を過ぎた記録（`D-219`）と、対象レースの
+結果が本番DBに既に存在する場合を拒否する（`inference.build_overlay()` の
+`D-184` ガードと同じ考え方）。
 
 採点は `D-008` の規律に従う——回収率には必ずブートストラップ信頼区間を
 添え、少数の結果から結論を出さない。
@@ -17,7 +18,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -34,6 +35,11 @@ BetType = Literal["単勝", "複勝", "ワイド"]
 ALLOWED_BET_TYPES: frozenset[str] = frozenset({"単勝", "複勝", "ワイド"})
 
 DEFAULT_LOG_PATH = Path("data/predictions_log.jsonl")
+
+JST = timezone(timedelta(hours=9))
+
+# 馬券が返還になる馬の状態（`D-219`）。競走中止・失格は返還されず、不的中になる
+REFUND_STATUSES: frozenset[str] = frozenset({"出走取消", "競走除外"})
 
 # 記録と同じレースを機械的に買った場合の比較対象（`D-217`）
 BASELINE_FAVORITES = "1〜3番人気の複勝"
@@ -103,6 +109,9 @@ class PredictionRecord:
     # `selector-v2` が外した候補馬（`{"number", "reason", "note"}`）と、見送りの理由（`D-218`）
     excluded: list[dict] | None = None
     skip_reason: str | None = None
+    # 発走予定時刻（JST、ISO形式）と、勝率を出した推論キャッシュの素性（`D-219`）
+    post_at: str | None = None
+    model_version: dict | None = None
 
     def to_json(self) -> str:
         d = {
@@ -127,7 +136,30 @@ class PredictionRecord:
             d["excluded"] = self.excluded
         if self.skip_reason is not None:
             d["skip_reason"] = self.skip_reason
+        if self.post_at is not None:
+            d["post_at"] = self.post_at
+        if self.model_version is not None:
+            d["model_version"] = self.model_version
         return json.dumps(d, ensure_ascii=False)
+
+
+def post_at_iso(race: dict) -> str | None:
+    """出馬表の `date` と `post_time`（"15:40"）→ 発走予定時刻（JST）。どちらか無ければ `None`。"""
+    if not race.get("date") or not race.get("post_time"):
+        return None
+    return datetime.fromisoformat(f"{race['date']}T{race['post_time']}").replace(tzinfo=JST).isoformat()
+
+
+def model_version(cache_meta: dict) -> dict:
+    """推論キャッシュのメタ情報から、記録に残す分だけを取り出す。"""
+    return {k: cache_meta.get(k) for k in ("trained_through", "built_at", "n_train_races", "n_rounds")}
+
+
+def reject_if_started(post_at: str | None, now: datetime | None = None) -> None:
+    """発走時刻を過ぎていたら `ValueError`。結果の取り込みは数日遅れるので、DBだけでは防げない。"""
+    if post_at is not None and (now or datetime.now(JST)) >= datetime.fromisoformat(post_at):
+        raise ValueError(f"発走時刻（{post_at}）を過ぎています。"
+                         "発走前に記録した予想でなければ検証に使えません（D-195）。")
 
 
 def _load_raw(log_path: Path) -> list[dict]:
@@ -176,17 +208,22 @@ def _validate_rule_agent(record: PredictionRecord) -> None:
 
 def append_prediction(
     record: PredictionRecord, *, log_path: Path = DEFAULT_LOG_PATH,
-    conn: duckdb.DuckDBPyConnection | None = None,
+    conn: duckdb.DuckDBPyConnection | None = None, now: datetime | None = None,
 ) -> None:
     """予想を1件追記する。
 
     `conn`（本番DBへの接続）を渡すと、**対象レースの結果が既に存在する
     場合に拒否する**——結果を見てから書いた予想は検証に使えないため。
     同じ `race_id` × `agent` の重複も拒否する（後出しでの差し替え防止）。
+    `record.post_at` を過ぎた記録も拒否する。`selector-v2` では `post_at` が必須（`D-219`）。
     """
     for p in record.picks:
         p.validate()
+    reject_if_started(record.post_at, now)
     if record.agent == RULE_AGENT:
+        if record.post_at is None:
+            raise ValueError("発走時刻（post_at）が分からないため、発走前の記録だと確かめられません。"
+                             "出馬表を取り直してください（D-219）")
         _validate_rule_agent(record)
     elif record.excluded is not None or record.skip_reason is not None:
         raise ValueError(f"excluded と skip_reason は {RULE_AGENT} だけが使えます")
@@ -239,14 +276,17 @@ def _race_roi(stakes: np.ndarray, gross: np.ndarray, *, n_boot: int, seed: int) 
             "ci95": [round(float(lo), 4), round(float(hi), 4)]}
 
 
+def _candidates_a(row: dict) -> list[int]:
+    return rule_candidates((row.get("market_snapshot") or {}).get("horses", []))["A"]
+
+
 def _baseline_numbers(row: dict, final_popularity: dict[int, int]) -> dict[str, list[int]]:
     """1レースぶんの、機械的な買い方が選ぶ馬番（どちらも複勝で買う、`D-217`）。
 
     記録時点の `market_snapshot` があればそれを使い、無い旧記録は確定人気で代用する。
     ほかの規則はモデル確率と記録時点のオッズの両方が要るので、旧記録では作れない。
     """
-    snap = [h for h in (row.get("market_snapshot") or {}).get("horses", [])
-            if h.get("number") in final_popularity]  # 記録後の取消を除く
+    snap = (row.get("market_snapshot") or {}).get("horses", [])
     pop = {h["number"]: h["popularity"] for h in snap if h.get("popularity")} or final_popularity
     out = {BASELINE_FAVORITES: sorted(pop, key=lambda n: (pop[n], n))[:3]}
     candidates = rule_candidates(snap)
@@ -255,12 +295,57 @@ def _baseline_numbers(row: dict, final_popularity: dict[int, int]) -> dict[str, 
     return out
 
 
+def _is_refunded(race_id: int, pick: dict, scratched: set[tuple[int, int]]) -> bool:
+    return any((race_id, n) in scratched for n in pick["horse_numbers"])
+
+
+def _score_exclusions(
+    rows: list[dict], payouts: dict, scratched: set[tuple[int, int]], *, n_boot: int, seed: int,
+) -> dict:
+    """`selector-v2` が外した候補馬と残した候補馬を、同額の複勝で買った場合の成績（`D-219`）。
+
+    外す判断が得なら、`excluded` の回収率が `kept` を下回る。外した馬が1頭も無いレースは、
+    判断をしていないので `kept` にも入れない。
+    """
+    values: dict[str, list[tuple[int, float]]] = {"excluded": [], "kept": []}
+    by_reason: dict[str, list[float]] = {}
+    for row in rows:
+        reasons = {int(e["number"]): e["reason"] for e in row.get("excluded") or []}
+        if not reasons:
+            continue
+        rid = row["race_id"]
+        for n in _candidates_a(row):
+            if (rid, n) in scratched:
+                continue
+            ret = payouts.get((rid, "複勝", frozenset([n])), 0.0)
+            values["excluded" if n in reasons else "kept"].append((rid, ret))
+            if n in reasons:
+                by_reason.setdefault(reasons[n], []).append(ret)
+
+    def summary(pairs: list[tuple[int, float]]) -> dict | None:
+        if not pairs:
+            return None
+        races = sorted({rid for rid, _ in pairs})
+        stakes = np.array([sum(1.0 for r, _ in pairs if r == rid) for rid in races])
+        gross = np.array([sum(v for r, v in pairs if r == rid) for rid in races])
+        return {"n_horses": len(pairs), "n_in_money": sum(v > 0 for _, v in pairs),
+                **_race_roi(stakes, gross, n_boot=n_boot, seed=seed)}
+
+    return {
+        **{k: summary(v) for k, v in values.items()},
+        "by_reason": {k: {"n_horses": len(v), "n_in_money": sum(x > 0 for x in v),
+                          "roi": round(float(np.mean(v)), 4)} for k, v in sorted(by_reason.items())},
+    }
+
+
 def _compare_with_baselines(
-    conn: duckdb.DuckDBPyConnection, rows: list[dict], payouts: dict, *, n_boot: int, seed: int,
+    conn: duckdb.DuckDBPyConnection, rows: list[dict], payouts: dict,
+    scratched: set[tuple[int, int]], *, n_boot: int, seed: int,
 ) -> dict:
     """記録した買い目を、同じレースを機械的に買った場合と比べる（`D-217`）。
 
-    各レースの賭け金の合計は記録と揃え、選ばれた馬に均等に割る。
+    各レースの賭け金の合計は記録と揃え、選ばれた馬に均等に割る。記録後に取消・除外になった馬は、
+    どちらの側でも返還として賭け金から除く（`D-219`）。全て返還のレースは比べない。
     """
     popularity: dict[int, dict[int, int]] = {}
     for rid, number, pop in conn.execute(
@@ -272,10 +357,14 @@ def _compare_with_baselines(
     per_rule: dict[str, list[tuple[float, float, float]]] = {}
     for row in rows:
         rid = row["race_id"]
-        stake = sum(p["stake"] for p in row["picks"])
+        picks = [p for p in row["picks"] if not _is_refunded(rid, p, scratched)]
+        if not picks:
+            continue
+        stake = sum(p["stake"] for p in picks)
         gross = sum(payouts.get((rid, p["bet_type"], frozenset(p["horse_numbers"])), 0.0)
-                    * p["stake"] for p in row["picks"])
+                    * p["stake"] for p in picks)
         for name, numbers in _baseline_numbers(row, popularity.get(rid, {})).items():
+            numbers = [n for n in numbers if (rid, n) not in scratched]
             if numbers:
                 base = np.mean([payouts.get((rid, "複勝", frozenset([n])), 0.0) for n in numbers])
                 per_rule.setdefault(name, []).append((stake, gross, stake * float(base)))
@@ -300,8 +389,10 @@ def score_predictions(
     """記録済みの予想を、結果が確定したものだけ採点する。
 
     戻り値は券種別・全体の `n`・回収率・95%信頼区間（`D-008` の規律。
-    リサンプリング単位は賭け1点）。**結果が未確定のレースは除外する。**
+    リサンプリング単位はレース、`D-078`）。取消・除外で返還になった買い目は、賭け金にも
+    点数にも入れず `n_bets_refunded` に数える（`D-219`）。**結果が未確定のレースは除外する。**
     `vs_baselines` は機械的な買い方との対比較で、リサンプリング単位はレース（`D-217`）。
+    `exclusions` は、外した候補馬と残した候補馬の比較（`D-219`）。
     """
     raw = _load_raw(log_path)
     if agent is not None:
@@ -318,12 +409,20 @@ def score_predictions(
         ).fetchall()
     }
     payouts = _payout_lookup(conn, sorted(settled))
+    scratched = set(conn.execute(
+        "SELECT race_id, number FROM runners WHERE race_id = ANY(?) AND status = ANY(?)",
+        [sorted(settled), sorted(REFUND_STATUSES)],
+    ).fetchall())
 
     bets = []
+    n_refunded = 0
     for row in raw:
         if row["race_id"] not in settled:
             continue
         for p in row["picks"]:
+            if _is_refunded(row["race_id"], p, scratched):
+                n_refunded += 1
+                continue
             key = (row["race_id"], p["bet_type"], frozenset(p["horse_numbers"]))
             ret = payouts.get(key, 0.0)  # 払戻表に無い＝不的中
             bets.append({
@@ -336,20 +435,13 @@ def score_predictions(
     def summarize(rows: list[dict]) -> dict | None:
         if not rows:
             return None
-        stakes = np.array([b["stake"] for b in rows])
-        gross = np.array([b["payout_ratio"] * b["stake"] for b in rows])
-        roi = gross.sum() / stakes.sum()
-        rng = np.random.default_rng(seed)
-        idx = np.arange(len(rows))
-        boots = np.empty(n_boot)
-        for i in range(n_boot):
-            s = rng.choice(idx, len(idx), replace=True)
-            boots[i] = gross[s].sum() / stakes[s].sum()
-        lo, hi = np.percentile(boots, [2.5, 97.5])
+        races = sorted({b["race_id"] for b in rows})
+        stakes = np.array([sum(b["stake"] for b in rows if b["race_id"] == r) for r in races])
+        gross = np.array([sum(b["payout_ratio"] * b["stake"] for b in rows if b["race_id"] == r)
+                          for r in races])
         return {
-            "n_bets": len(rows), "roi": round(float(roi), 4),
-            "ci95": [round(float(lo), 4), round(float(hi), 4)],
-            "hit_rate": round(float((gross > 0).mean()), 4),
+            "n_bets": len(rows), **_race_roi(stakes, gross, n_boot=n_boot, seed=seed),
+            "hit_rate": round(float(np.mean([b["payout_ratio"] > 0 for b in rows])), 4),
         }
 
     by_type = {}
@@ -364,13 +456,18 @@ def score_predictions(
         "by_bet_type": by_type,
         "overall": summarize(bets),
         "vs_baselines": _compare_with_baselines(
-            conn, [r for r in raw if r["race_id"] in settled and r["picks"]], payouts, n_boot=n_boot, seed=seed),
+            conn, [r for r in raw if r["race_id"] in settled and r["picks"]], payouts, scratched,
+            n_boot=n_boot, seed=seed),
+        "exclusions": _score_exclusions(
+            [r for r in raw if r["race_id"] in settled], payouts, scratched, n_boot=n_boot, seed=seed),
         "caveat": (
             f"D-008の規律: 単勝回収率の標準誤差は概算 4/√n。"
             f"現在 n={len(bets)} 点で、この規模では回収率の差を主張できない可能性が高い。"
             "信頼区間を必ず添えて報告すること。"
         ),
     }
+    if n_refunded:
+        result["n_bets_refunded"] = n_refunded
     n_skipped = sum(1 for r in raw if r.get("skip_reason"))
     if n_skipped:
         result["n_races_skipped"] = n_skipped  # 見送り。回収率には入らない（`D-218`）

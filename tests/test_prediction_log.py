@@ -5,6 +5,7 @@
 """
 
 import json
+from datetime import datetime
 
 import duckdb
 import pytest
@@ -15,6 +16,7 @@ from umagic.prediction_log import (
     append_prediction,
     list_predictions,
     now_iso,
+    post_at_iso,
     score_predictions,
 )
 
@@ -31,10 +33,11 @@ def settled_conn():
     """1レースだけ結果が確定しているDB。払戻は複勝3番=180円、ワイド3-5番=420円。"""
     conn = duckdb.connect(":memory:")
     conn.execute("CREATE TABLE runners (race_id BIGINT, number SMALLINT, finish_pos SMALLINT, "
-                 "popularity SMALLINT)")
+                 "popularity SMALLINT, status VARCHAR DEFAULT '出走')")
     conn.execute("CREATE TABLE payouts (race_id BIGINT, bet_type VARCHAR, "
                  "combination SMALLINT[], payout BIGINT)")
-    conn.execute("INSERT INTO runners VALUES (1, 3, 1, 2), (1, 5, 2, 1), (1, 7, 8, 3)")
+    conn.execute("INSERT INTO runners (race_id, number, finish_pos, popularity) VALUES "
+                 "(1, 3, 1, 2), (1, 5, 2, 1), (1, 7, 8, 3)")
     conn.execute("INSERT INTO payouts VALUES "
                  "(1, '複勝', [3], 180), (1, 'ワイド', [3, 5], 420), (1, '単勝', [3], 320)")
     return conn
@@ -200,10 +203,11 @@ def test_baseline_uses_final_popularity_for_old_records(settled_conn, tmp_path):
 def test_baseline_ratio_rule_uses_snapshot_and_skips_scratched(settled_conn, tmp_path):
     """比の規則は記録時点の値で選ぶ。モデル確率3%未満と、記録後に取り消した馬は選ばない。"""
     log = tmp_path / "log.jsonl"
+    settled_conn.execute("INSERT INTO runners VALUES (1, 9, NULL, NULL, '出走取消')")
     snap = {"horses": [
         {"number": 3, "popularity": 1, "model_prob": 0.20, "ratio": 1.5},
         {"number": 5, "popularity": 2, "model_prob": 0.02, "ratio": 9.0},
-        {"number": 9, "popularity": 3, "model_prob": 0.30, "ratio": 5.0},  # DBに居ない＝取消
+        {"number": 9, "popularity": 3, "model_prob": 0.30, "ratio": 5.0},  # 記録後に取消
     ]}
     append_prediction(_record(race_id=1, picks=[Pick(bet_type="複勝", horse_numbers=[7])],
                               market_snapshot=snap), log_path=log)
@@ -227,6 +231,7 @@ def _v2_snapshot() -> dict:
 
 def _v2(picks, race_id=1, **kw) -> PredictionRecord:
     return _record(race_id=race_id, agent="selector-v2", picks=picks,
+                   post_at=kw.pop("post_at", "2099-01-01T15:40:00+09:00"),
                    market_snapshot=kw.pop("market_snapshot", _v2_snapshot()), **kw)
 
 
@@ -266,3 +271,69 @@ def test_v2_skip_is_logged_and_not_scored(settled_conn, tmp_path):
 def test_excluded_and_skip_are_only_for_v2(tmp_path):
     with pytest.raises(ValueError, match="selector-v2"):
         append_prediction(_record(race_id=1, skip_reason="DBが古い"), log_path=tmp_path / "log.jsonl")
+
+
+# --- D-219: 発走後の拒否・返還・外した判断の集計 -------------------------------------
+
+def test_append_rejects_after_post_time(tmp_path):
+    """結果の取り込みは数日遅れるので、発走時刻そのもので拒否する。"""
+    log = tmp_path / "log.jsonl"
+    post_at = post_at_iso({"date": "2026-12-27", "post_time": "15:40"})
+    with pytest.raises(ValueError, match="発走時刻"):
+        append_prediction(_record(post_at=post_at), log_path=log,
+                          now=datetime.fromisoformat("2026-12-27T06:40:00+00:00"))
+    append_prediction(_record(post_at=post_at), log_path=log,
+                      now=datetime.fromisoformat("2026-12-27T06:39:00+00:00"))
+    assert json.loads(log.read_text(encoding="utf-8"))["post_at"] == "2026-12-27T15:40:00+09:00"
+
+
+def test_v2_requires_post_time(tmp_path):
+    assert post_at_iso({"date": "2026-12-27", "post_time": None}) is None
+    with pytest.raises(ValueError, match="post_at"):
+        append_prediction(_v2([Pick("複勝", [3]), Pick("ワイド", [5, 7])], post_at=None),
+                          log_path=tmp_path / "log.jsonl")
+
+
+@pytest.mark.parametrize("status, refunded", [("出走取消", True), ("競走除外", True), ("競走中止", False)])
+def test_scratched_horse_is_refunded_not_lost(settled_conn, tmp_path, status, refunded):
+    log = tmp_path / "log.jsonl"
+    settled_conn.execute("INSERT INTO runners VALUES (1, 9, NULL, NULL, ?)", [status])
+    append_prediction(_record(race_id=1, picks=[
+        Pick("複勝", [3]), Pick("複勝", [9]), Pick("ワイド", [3, 9])]), log_path=log)
+    out = score_predictions(settled_conn, log_path=log)
+    assert out.get("n_bets_refunded", 0) == (2 if refunded else 0)
+    assert out["overall"]["roi"] == pytest.approx(1.8 if refunded else 0.6)
+    assert out["vs_baselines"]["1〜3番人気の複勝"]["agent"]["roi"] == out["overall"]["roi"]
+
+
+def test_all_refunded_race_has_no_roi(settled_conn, tmp_path):
+    log = tmp_path / "log.jsonl"
+    settled_conn.execute("INSERT INTO runners VALUES (1, 9, NULL, NULL, '競走除外')")
+    append_prediction(_record(race_id=1, picks=[Pick("複勝", [9])]), log_path=log)
+    out = score_predictions(settled_conn, log_path=log)
+    assert out["overall"] is None and out["vs_baselines"] == {} and out["n_bets_refunded"] == 1
+
+
+def test_exclusions_compare_excluded_and_kept_candidates(settled_conn, tmp_path):
+    """候補 3・5・7 のうち、的中した3番を外し、5・7番を残した場合。"""
+    log = tmp_path / "log.jsonl"
+    append_prediction(_v2([Pick("ワイド", [5, 7])], excluded=[{"number": 3, "reason": "騎手"}]),
+                      log_path=log)
+    out = score_predictions(settled_conn, log_path=log)["exclusions"]
+    assert out["excluded"]["n_horses"] == 1 and out["excluded"]["roi"] == pytest.approx(1.8)
+    assert out["kept"]["n_horses"] == 2 and out["kept"]["roi"] == 0
+    assert out["by_reason"] == {"騎手": {"n_horses": 1, "n_in_money": 1, "roi": 1.8}}
+
+
+def test_overall_interval_resamples_races_not_bets(settled_conn, tmp_path):
+    """1レースしか無ければ、何点買っていても区間は1点に潰れる（`D-078`）。"""
+    log = tmp_path / "log.jsonl"
+    append_prediction(_record(race_id=1, picks=[Pick("複勝", [3]), Pick("複勝", [7])]), log_path=log)
+    out = score_predictions(settled_conn, log_path=log)["overall"]
+    assert out["ci95"] == [out["roi"], out["roi"]] and out["n_races"] == 1
+
+
+def test_model_version_is_stored(tmp_path):
+    log = tmp_path / "log.jsonl"
+    append_prediction(_record(model_version={"trained_through": "2026-12-27"}), log_path=log)
+    assert json.loads(log.read_text(encoding="utf-8"))["model_version"]["trained_through"] == "2026-12-27"

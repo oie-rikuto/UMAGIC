@@ -44,6 +44,7 @@ from umagic.production_model import (  # noqa: E402
     explain_with_cache,
     predict_with_cache,
 )
+from umagic.prediction_log import model_version, post_at_iso  # noqa: E402
 from umagic.sources.netkeiba import PostPositionsNotDrawn, parse_shutuba  # noqa: E402
 from umagic.market_snapshot import fetch_snapshot  # noqa: E402
 from umagic.track_measure import course_of, fetch_track_measure  # noqa: E402
@@ -157,6 +158,8 @@ def run(race_id: str) -> dict:
     result.update({
         "status": "ready",
         "training_data_gap_days": gap_days,
+        "post_at": post_at_iso(shutuba.race),
+        "model_version": model_version(cache_meta),
         "predictions": [
             {
                 "number": n, "horse_name": horse_names[n], "win_prob": round(p, 4),

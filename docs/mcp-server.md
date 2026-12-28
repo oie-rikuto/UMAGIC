@@ -19,7 +19,7 @@
 | `lookup_doc(doc_id)` | `D-xxx`/`Q-xxx`/`R-xxx`/`F-xxx` のいずれかを指定して全文を1件取得する |
 | `search_docs(query, doc=None)` | 上記4体系（`decisions.md`/`open-questions.md`/`requirements.md`/`domain-knowledge.md`）を横断検索する |
 | `list_source_files(subdir)` | `src/umagic/` または `docs/` 配下のファイル一覧を返す |
-| `log_prediction(race_id, picks, agent, ...)` | **発走前に**予想を記録する（`D-195`）。結果確定済みのレースは拒否する。券種は`単勝`/`複勝`/`ワイド`のみ |
+| `log_prediction(race_id, picks, agent, ...)` | **発走前に**予想を記録する（`D-195`）。発走時刻を過ぎたレースと結果確定済みのレースは拒否する（`D-219`）。券種は`単勝`/`複勝`/`ワイド`のみ |
 | `score_agent(agent)` | 記録済みの予想を採点する（`D-195`）。回収率と95%信頼区間 |
 | `list_logged_predictions(agent)` | 記録の一覧 |
 | `horse_form(race_id, numbers, last_n, time_budget_sec)` | 出走馬ごとの**全走成績（地方・海外を含む）**と調教の評価（`D-214`）。`jra_starts_missing_from_db`は、馬ページにあるJRAの走でDBの最終出走日より後のもの（モデルが見ていない走）。1頭5秒の間隔のため16頭で約80秒かかるので、`time_budget_sec`（既定45秒）で止めて`remaining_numbers`を返す。**空になるまで同じ引数で繰り返し呼ぶ** |

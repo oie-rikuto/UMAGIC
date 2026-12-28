@@ -77,9 +77,12 @@ from umagic.prediction_log import (
     PredictionRecord,
     append_prediction,
     list_predictions,
+    model_version,
     now_iso,
+    post_at_iso,
     score_predictions,
 )
+from umagic.backup import try_backup_records
 from umagic.market_snapshot import fetch_snapshot
 from umagic.track_measure import course_of, fetch_track_measure
 from umagic.race_context import (
@@ -628,6 +631,10 @@ def log_prediction(
     検証に使えないため（`D-187` が示した in-sample の罠と同じ）。同じ
     `race_id` × `agent` の重複記録も拒否する（後出しでの差し替え防止）。
 
+    **発走時刻を過ぎた記録も拒否する**（`D-219`）。発走時刻は出馬表から取る。`selector-v2` は、
+    出馬表が取れず発走時刻が分からないときも拒否するので、時間をおいて呼び直す。勝率を出した
+    推論キャッシュの素性（`model_version`）はサーバーが付け、記録後にiCloud Driveへ写しを取る。
+
     `agent` は構成の名前。異なる方針のエージェントを比較したいときに分ける。
     `confidence` は自己申告の確信度（`"高"`/`"中"`/`"低"` など）。
 
@@ -668,8 +675,13 @@ def log_prediction(
     # 記録は妨げない——weight_confirmed=None（未確認）のまま記録する
     weight_confirmed: bool | None = None
     shutuba_now = _fetch_shutuba_safe(race_id)
+    race_now: dict = {}
     if not isinstance(shutuba_now, dict) and shutuba_now.entries:
+        race_now = shutuba_now.race
         weight_confirmed = all(e.get("horse_weight") is not None for e in shutuba_now.entries)
+
+    meta_path = PREDICTION_CACHE_DIR / CACHE_META_FILENAME
+    version = model_version(json.loads(meta_path.read_text(encoding="utf-8"))) if meta_path.exists() else None
 
     conn = duckdb.connect(str(ROOT / "data" / "umagic.duckdb"), read_only=True)
     try:
@@ -678,7 +690,7 @@ def log_prediction(
         ).fetchone()
         record = PredictionRecord(
             race_id=int(race_id),
-            race_date=str(race_date[0]) if race_date else "",
+            race_date=str(race_date[0] if race_date else race_now.get("date", "")),
             logged_at=now_iso(), agent=agent, picks=pick_objs,
             confidence=confidence, reasoning=reasoning,
             model_probs={str(k): float(v) for k, v in (model_probs or {}).items()},
@@ -686,6 +698,7 @@ def log_prediction(
             market_snapshot=market_snapshot, data_health=data_health,
             track_measure=track_measure,
             excluded=excluded, skip_reason=skip_reason,
+            post_at=post_at_iso(race_now), model_version=version,
         )
         append_prediction(record, log_path=ROOT / DEFAULT_LOG_PATH, conn=conn)
     except ValueError as e:
@@ -697,6 +710,7 @@ def log_prediction(
         "logged": True, "race_id": int(race_id), "agent": agent,
         "n_picks": len(pick_objs), "weight_confirmed": weight_confirmed,
         "note": "発走前の記録として保存した。結果確定後に score_predictions で採点できる。",
+        "backup": try_backup_records(ROOT / "data"),
     }
     if weight_confirmed is False:
         out["warning"] = ("馬体重が未発表の状態で記録された（運用ランブック1.2節違反、"
@@ -709,13 +723,15 @@ def log_prediction(
 def score_agent(agent: str | None = None) -> dict:
     """記録済みの予想のうち、**結果が確定したものだけ**を採点する（`D-195`）。
 
-    券種別・全体の賭け数・回収率・95%信頼区間（レース単位ではなく賭け
-    1点単位のブートストラップ）を返す。`agent` を指定するとその構成だけを
+    券種別・全体の賭け数・回収率・95%信頼区間（レース単位のブートストラップ、
+    `D-078`）を返す。取消・除外で返還になった買い目は除く（`n_bets_refunded`、`D-219`）。`agent` を指定するとその構成だけを
     採点する（省略時は全件）。
 
     `vs_baselines` は、同じレースを機械的に買った場合（1〜3番人気、5番人気以内で
     モデル上位3頭、比の上位3頭。いずれも複勝）との対比較で、信頼区間はレース単位（`D-217`）。
     **成績を報告するときは、回収率だけでなくこの差（`diff`）も必ず示すこと。**
+    `exclusions` は、`selector-v2` が外した候補馬と残した候補馬を、同額の複勝で買った場合の
+    成績（`D-219`）。外した側の回収率が低ければ、外す判断が得だったことになる。
 
     **`D-008` の規律を必ず守ること**——単勝回収率の標準誤差は概算
     `4/√n` で、n=240程度でも74%〜126%の範囲は有意差を主張できない。
