@@ -110,13 +110,28 @@ def market_probs(win_odds: dict[int, float]) -> dict[int, float]:
     return {n: v / total for n, v in inv.items()} if total else {}
 
 
+def rule_candidates(horses: list[dict]) -> dict[str, list[int]]:
+    """`selector-v2` の候補馬を固定ルールで選ぶ（`D-218`）。数値を変えるときは別のエージェント名にする。
+
+    A（堅め）: 5番人気以内のうち、モデル確率の上位3頭
+    B（穴狙い）: モデル確率3%以上のうち、比（モデル÷市場）の上位3頭（`D-213` の規則と同じ）
+    """
+    known = [h for h in horses if h.get("model_prob") is not None and h.get("ratio") is not None]
+    a = sorted((h for h in known if (h.get("popularity") or 99) <= 5),
+               key=lambda h: (-h["model_prob"], h["number"]))
+    b = sorted((h for h in known if h["model_prob"] >= 0.03),
+               key=lambda h: (-h["ratio"], h["number"]))
+    return {"A": [h["number"] for h in a[:3]], "B": [h["number"] for h in b[:3]]}
+
+
 def build_snapshot(
     race_id: str | int, tfw_html: str, wide_html: str, *,
     model_probs: dict[int, float] | None = None, now: datetime | None = None,
 ) -> dict:
     """2つのページから、時刻つきのスナップショットを作る。
 
-    `model_probs`（馬番→勝率）を渡すと、馬ごとに比（モデル÷市場）も付ける。
+    `model_probs`（馬番→勝率）を渡すと、馬ごとに比（モデル÷市場）と、`selector-v2` の
+    候補馬（`candidates`、`D-218`）も付ける。
     **オッズは取った時刻のもの**——`log_prediction` に渡して、予測を記録した時刻と揃える。
     """
     horses = parse_win_place(tfw_html)
@@ -129,7 +144,7 @@ def build_snapshot(
             h["model_prob"] = round(m, 4) if m is not None else None
             h["ratio"] = round(m / p, 2) if m is not None else None
     t = (now or datetime.now(JST)).astimezone(JST)
-    return {
+    snap = {
         "race_id": int(race_id),
         "fetched_at": t.isoformat(timespec="seconds"),
         "source": "Yahoo!スポーツ競馬（中間オッズ。締切までに動く）",
@@ -137,6 +152,9 @@ def build_snapshot(
         "wide": parse_pair_odds(wide_html),
         "overround_note": "market_prob は normalize(1/単勝オッズ)。控除率を除いた確率ではなく、合計を1にしただけの値",
     }
+    if model_probs is not None:
+        snap["candidates"] = rule_candidates(horses)
+    return snap
 
 
 def fetch_snapshot(fetcher, race_id: str | int, *, model_probs: dict[int, float] | None = None) -> dict:

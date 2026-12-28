@@ -611,10 +611,11 @@ def query_history(sql: str, max_rows: int = 200) -> dict:
 
 @server.tool()
 def log_prediction(
-    race_id: str, picks: list[dict], agent: str = "selector-v1",
+    race_id: str, picks: list[dict], agent: str = "selector-v2",
     confidence: str = "", reasoning: str = "", model_probs: dict | None = None,
     market_snapshot: dict | None = None, data_health: dict | None = None,
     track_measure: dict | None = None,
+    excluded: list[dict] | None = None, skip_reason: str | None = None,
 ) -> dict:
     """**発走前に**予想を記録する（`D-195`）。後で採点するために使う。
 
@@ -636,6 +637,12 @@ def log_prediction(
     「履歴が欠けた状態の予測」と「そろった状態の予測」を分けて読める（`D-212`）。
     `track_measure`（`track_measure` ツールの戻り値）も同じく、記録した時点の含水率・クッション値を
     残す（`D-216`）。
+
+    **`agent="selector-v2"` のとき**（`D-218`）は、`market_snapshot` の `candidates["A"]` の馬を、
+    買うか `excluded` に入れるかのどちらかにする。`excluded` は
+    `[{"number": 2, "reason": "馬体重", "note": "-18kg"}]` で、`reason` は `馬体重`/`枠・コース`/
+    `騎手`/`調教・陣営`/`馬場`/`データ不備` のいずれか。見送るときは `picks` を空にして `skip_reason`
+    （`候補をすべて除外`/`DBが古い`/`オッズ取得不可`）を渡す。
 
     **記録しただけでは何も検証されない。** `score_predictions` で採点でき
     るのは結果が確定してからで、`D-008` の規律上、意味のある結論には
@@ -678,6 +685,7 @@ def log_prediction(
             weight_confirmed=weight_confirmed,
             market_snapshot=market_snapshot, data_health=data_health,
             track_measure=track_measure,
+            excluded=excluded, skip_reason=skip_reason,
         )
         append_prediction(record, log_path=ROOT / DEFAULT_LOG_PATH, conn=conn)
     except ValueError as e:
@@ -704,6 +712,10 @@ def score_agent(agent: str | None = None) -> dict:
     券種別・全体の賭け数・回収率・95%信頼区間（レース単位ではなく賭け
     1点単位のブートストラップ）を返す。`agent` を指定するとその構成だけを
     採点する（省略時は全件）。
+
+    `vs_baselines` は、同じレースを機械的に買った場合（1〜3番人気、5番人気以内で
+    モデル上位3頭、比の上位3頭。いずれも複勝）との対比較で、信頼区間はレース単位（`D-217`）。
+    **成績を報告するときは、回収率だけでなくこの差（`diff`）も必ず示すこと。**
 
     **`D-008` の規律を必ず守ること**——単勝回収率の標準誤差は概算
     `4/√n` で、n=240程度でも74%〜126%の範囲は有意差を主張できない。

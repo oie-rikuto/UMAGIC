@@ -75,3 +75,4 @@ def test_build_snapshot_has_timestamp_ratio_and_wide():
     assert sum(x["market_prob"] for x in snap["horses"] if x["market_prob"]) == pytest.approx(1, abs=1e-2)
     assert h[3]["market_prob"] is None  # 取消馬は市場確率なし
     assert len(snap["wide"]) == 3
+    assert snap["candidates"] == {"A": [1, 9, 5], "B": [5, 1, 9]}  # `D-218`

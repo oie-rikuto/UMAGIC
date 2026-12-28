@@ -25,6 +25,8 @@ import duckdb
 import numpy as np
 import polars as pl
 
+from umagic.market_snapshot import rule_candidates
+
 BetType = Literal["単勝", "複勝", "ワイド"]
 
 # `D-008`: 主評価券種は分散の小さい複勝・ワイド。3連単は控除率27.5%かつ
@@ -32,6 +34,18 @@ BetType = Literal["単勝", "複勝", "ワイド"]
 ALLOWED_BET_TYPES: frozenset[str] = frozenset({"単勝", "複勝", "ワイド"})
 
 DEFAULT_LOG_PATH = Path("data/predictions_log.jsonl")
+
+# 記録と同じレースを機械的に買った場合の比較対象（`D-217`）
+BASELINE_FAVORITES = "1〜3番人気の複勝"
+BASELINE_RATIO = "比の上位3頭の複勝（モデル確率3%以上）"
+BASELINE_RULE_A = "5番人気以内でモデル上位3頭の複勝"
+
+# `selector-v2`（`D-218`）は候補馬を固定ルールで決め、エージェントは外す判断だけをする。
+# 理由を固定の区分で残させ、外した判断が得だったかを後から集計できるようにする
+RULE_AGENT = "selector-v2"
+EXCLUDE_REASONS: frozenset[str] = frozenset(
+    {"馬体重", "枠・コース", "騎手", "調教・陣営", "馬場", "データ不備"})
+SKIP_REASONS: frozenset[str] = frozenset({"候補をすべて除外", "DBが古い", "オッズ取得不可"})
 
 
 @dataclass(frozen=True)
@@ -86,6 +100,9 @@ class PredictionRecord:
     # 記録した時点のJRA公式の馬場情報（含水率・クッション値、`track_measure`、`D-216`）。
     # 馬場状態（良・稍重…）の4段階より細かい情報を、後から読み返せるように残す
     track_measure: dict | None = None
+    # `selector-v2` が外した候補馬（`{"number", "reason", "note"}`）と、見送りの理由（`D-218`）
+    excluded: list[dict] | None = None
+    skip_reason: str | None = None
 
     def to_json(self) -> str:
         d = {
@@ -106,6 +123,10 @@ class PredictionRecord:
             d["data_health"] = self.data_health
         if self.track_measure is not None:
             d["track_measure"] = self.track_measure
+        if self.excluded is not None:
+            d["excluded"] = self.excluded
+        if self.skip_reason is not None:
+            d["skip_reason"] = self.skip_reason
         return json.dumps(d, ensure_ascii=False)
 
 
@@ -120,6 +141,39 @@ def _load_raw(log_path: Path) -> list[dict]:
     return out
 
 
+def _validate_rule_agent(record: PredictionRecord) -> None:
+    """`selector-v2` の記録が固定ルールに従っているかを確かめる（`D-218`）。
+
+    候補馬は、買うか、理由の区分を付けて外すかのどちらかでなければならない。
+    """
+    excluded = record.excluded or []
+    for e in excluded:
+        if e.get("reason") not in EXCLUDE_REASONS:
+            raise ValueError(f"excluded の reason={e.get('reason')!r} は対象外です。"
+                             f"{sorted(EXCLUDE_REASONS)} のいずれか")
+    if record.skip_reason is not None:
+        if record.skip_reason not in SKIP_REASONS:
+            raise ValueError(f"skip_reason={record.skip_reason!r} は対象外です。"
+                             f"{sorted(SKIP_REASONS)} のいずれか")
+        if record.picks:
+            raise ValueError("見送り（skip_reason）と picks は同時に指定できません")
+        if record.skip_reason != "候補をすべて除外":
+            return
+    snap = record.market_snapshot or {}
+    if not snap.get("horses"):
+        raise ValueError(f"{RULE_AGENT} の記録には market_snapshot が必要です")
+    candidates = set(rule_candidates(snap["horses"])["A"])
+    if not candidates:
+        raise ValueError("market_snapshot にモデル確率が無く、候補馬を決められません。"
+                         "model_probs を渡して market_snapshot を取り直してください")
+    out = {int(e["number"]) for e in excluded}
+    bought = {n for p in record.picks for n in p.horse_numbers}
+    if bought | out != candidates or bought & out:
+        raise ValueError(
+            f"候補馬 {sorted(candidates)} は、買うか excluded に入れるかのどちらかです"
+            f"（買い目: {sorted(bought)}、除外: {sorted(out)}）")
+
+
 def append_prediction(
     record: PredictionRecord, *, log_path: Path = DEFAULT_LOG_PATH,
     conn: duckdb.DuckDBPyConnection | None = None,
@@ -132,7 +186,11 @@ def append_prediction(
     """
     for p in record.picks:
         p.validate()
-    if not record.picks:
+    if record.agent == RULE_AGENT:
+        _validate_rule_agent(record)
+    elif record.excluded is not None or record.skip_reason is not None:
+        raise ValueError(f"excluded と skip_reason は {RULE_AGENT} だけが使えます")
+    if not record.picks and record.skip_reason is None:
         raise ValueError("picks が空です。買い目を1点以上指定してください")
 
     if conn is not None:
@@ -172,6 +230,69 @@ def _payout_lookup(conn: duckdb.DuckDBPyConnection, race_ids: list[int]) -> dict
     return out
 
 
+def _race_roi(stakes: np.ndarray, gross: np.ndarray, *, n_boot: int, seed: int) -> dict:
+    """レースを単位にリサンプリングした回収率（`D-078`）。"""
+    idx = np.random.default_rng(seed).integers(0, len(stakes), (n_boot, len(stakes)))
+    boots = gross[idx].sum(axis=1) / stakes[idx].sum(axis=1)
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return {"n_races": len(stakes), "roi": round(float(gross.sum() / stakes.sum()), 4),
+            "ci95": [round(float(lo), 4), round(float(hi), 4)]}
+
+
+def _baseline_numbers(row: dict, final_popularity: dict[int, int]) -> dict[str, list[int]]:
+    """1レースぶんの、機械的な買い方が選ぶ馬番（どちらも複勝で買う、`D-217`）。
+
+    記録時点の `market_snapshot` があればそれを使い、無い旧記録は確定人気で代用する。
+    ほかの規則はモデル確率と記録時点のオッズの両方が要るので、旧記録では作れない。
+    """
+    snap = [h for h in (row.get("market_snapshot") or {}).get("horses", [])
+            if h.get("number") in final_popularity]  # 記録後の取消を除く
+    pop = {h["number"]: h["popularity"] for h in snap if h.get("popularity")} or final_popularity
+    out = {BASELINE_FAVORITES: sorted(pop, key=lambda n: (pop[n], n))[:3]}
+    candidates = rule_candidates(snap)
+    out[BASELINE_RULE_A] = candidates["A"]
+    out[BASELINE_RATIO] = candidates["B"]
+    return out
+
+
+def _compare_with_baselines(
+    conn: duckdb.DuckDBPyConnection, rows: list[dict], payouts: dict, *, n_boot: int, seed: int,
+) -> dict:
+    """記録した買い目を、同じレースを機械的に買った場合と比べる（`D-217`）。
+
+    各レースの賭け金の合計は記録と揃え、選ばれた馬に均等に割る。
+    """
+    popularity: dict[int, dict[int, int]] = {}
+    for rid, number, pop in conn.execute(
+        "SELECT race_id, number, popularity FROM runners "
+        "WHERE race_id = ANY(?) AND popularity IS NOT NULL", [[r["race_id"] for r in rows]],
+    ).fetchall():
+        popularity.setdefault(rid, {})[number] = pop
+
+    per_rule: dict[str, list[tuple[float, float, float]]] = {}
+    for row in rows:
+        rid = row["race_id"]
+        stake = sum(p["stake"] for p in row["picks"])
+        gross = sum(payouts.get((rid, p["bet_type"], frozenset(p["horse_numbers"])), 0.0)
+                    * p["stake"] for p in row["picks"])
+        for name, numbers in _baseline_numbers(row, popularity.get(rid, {})).items():
+            if numbers:
+                base = np.mean([payouts.get((rid, "複勝", frozenset([n])), 0.0) for n in numbers])
+                per_rule.setdefault(name, []).append((stake, gross, stake * float(base)))
+
+    out = {}
+    for name, values in per_rule.items():
+        stakes, gross, base = (np.array(v) for v in zip(*values))
+        diff = _race_roi(stakes, gross - base, n_boot=n_boot, seed=seed)
+        out[name] = {
+            "n_races": len(stakes),
+            "agent": _race_roi(stakes, gross, n_boot=n_boot, seed=seed),
+            "baseline": _race_roi(stakes, base, n_boot=n_boot, seed=seed),
+            "diff": {"roi": diff["roi"], "ci95": diff["ci95"]},
+        }
+    return out
+
+
 def score_predictions(
     conn: duckdb.DuckDBPyConnection, *, log_path: Path = DEFAULT_LOG_PATH,
     agent: str | None = None, n_boot: int = 2000, seed: int = 42,
@@ -180,6 +301,7 @@ def score_predictions(
 
     戻り値は券種別・全体の `n`・回収率・95%信頼区間（`D-008` の規律。
     リサンプリング単位は賭け1点）。**結果が未確定のレースは除外する。**
+    `vs_baselines` は機械的な買い方との対比較で、リサンプリング単位はレース（`D-217`）。
     """
     raw = _load_raw(log_path)
     if agent is not None:
@@ -241,12 +363,17 @@ def score_predictions(
         "n_races_settled": n_settled,
         "by_bet_type": by_type,
         "overall": summarize(bets),
+        "vs_baselines": _compare_with_baselines(
+            conn, [r for r in raw if r["race_id"] in settled and r["picks"]], payouts, n_boot=n_boot, seed=seed),
         "caveat": (
             f"D-008の規律: 単勝回収率の標準誤差は概算 4/√n。"
             f"現在 n={len(bets)} 点で、この規模では回収率の差を主張できない可能性が高い。"
             "信頼区間を必ず添えて報告すること。"
         ),
     }
+    n_skipped = sum(1 for r in raw if r.get("skip_reason"))
+    if n_skipped:
+        result["n_races_skipped"] = n_skipped  # 見送り。回収率には入らない（`D-218`）
     if n_weight_unconfirmed:
         result["warning"] = (
             f"{n_weight_unconfirmed}件が馬体重未発表の状態で記録されている"

@@ -30,10 +30,11 @@ def _record(race_id: int = 202699010101, agent: str = "selector-v1", **kw) -> Pr
 def settled_conn():
     """1レースだけ結果が確定しているDB。払戻は複勝3番=180円、ワイド3-5番=420円。"""
     conn = duckdb.connect(":memory:")
-    conn.execute("CREATE TABLE runners (race_id BIGINT, number SMALLINT, finish_pos SMALLINT)")
+    conn.execute("CREATE TABLE runners (race_id BIGINT, number SMALLINT, finish_pos SMALLINT, "
+                 "popularity SMALLINT)")
     conn.execute("CREATE TABLE payouts (race_id BIGINT, bet_type VARCHAR, "
                  "combination SMALLINT[], payout BIGINT)")
-    conn.execute("INSERT INTO runners VALUES (1, 3, 1), (1, 5, 2), (1, 7, 8)")
+    conn.execute("INSERT INTO runners VALUES (1, 3, 1, 2), (1, 5, 2, 1), (1, 7, 8, 3)")
     conn.execute("INSERT INTO payouts VALUES "
                  "(1, '複勝', [3], 180), (1, 'ワイド', [3, 5], 420), (1, '単勝', [3], 320)")
     return conn
@@ -179,3 +180,89 @@ def test_track_measure_is_stored_when_given(tmp_path):
     )
     append_prediction(rec, log_path=log)
     assert json.loads(log.read_text(encoding="utf-8").splitlines()[0])["track_measure"] == tm
+
+
+# --- D-217: 機械的な買い方との比較 -------------------------------------------------
+
+def test_baseline_uses_final_popularity_for_old_records(settled_conn, tmp_path):
+    """`market_snapshot` の無い旧記録は確定人気で比べ、比の規則は出さない。"""
+    log = tmp_path / "log.jsonl"
+    append_prediction(_record(race_id=1, picks=[
+        Pick(bet_type="複勝", horse_numbers=[3], stake=10.0)]), log_path=log)
+    out = score_predictions(settled_conn, log_path=log)["vs_baselines"]
+    assert list(out) == ["1〜3番人気の複勝"]
+    row = out["1〜3番人気の複勝"]
+    assert row["agent"]["roi"] == pytest.approx(1.8)
+    assert row["baseline"]["roi"] == pytest.approx(0.6)  # 3頭に均等、的中は3番の1.8倍だけ
+    assert row["diff"]["roi"] == pytest.approx(1.2)
+
+
+def test_baseline_ratio_rule_uses_snapshot_and_skips_scratched(settled_conn, tmp_path):
+    """比の規則は記録時点の値で選ぶ。モデル確率3%未満と、記録後に取り消した馬は選ばない。"""
+    log = tmp_path / "log.jsonl"
+    snap = {"horses": [
+        {"number": 3, "popularity": 1, "model_prob": 0.20, "ratio": 1.5},
+        {"number": 5, "popularity": 2, "model_prob": 0.02, "ratio": 9.0},
+        {"number": 9, "popularity": 3, "model_prob": 0.30, "ratio": 5.0},  # DBに居ない＝取消
+    ]}
+    append_prediction(_record(race_id=1, picks=[Pick(bet_type="複勝", horse_numbers=[7])],
+                              market_snapshot=snap), log_path=log)
+    out = score_predictions(settled_conn, log_path=log)["vs_baselines"]
+    assert out["比の上位3頭の複勝（モデル確率3%以上）"]["baseline"]["roi"] == pytest.approx(1.8)
+    assert out["1〜3番人気の複勝"]["baseline"]["roi"] == pytest.approx(0.9)
+
+
+# --- D-218: selector-v2 の固定ルール -------------------------------------------------
+
+def _v2_snapshot() -> dict:
+    """A の候補は 3・5・7（6番人気の9番はモデル1位でも入らない）。"""
+    return {"horses": [
+        {"number": 3, "popularity": 1, "model_prob": 0.20, "ratio": 0.8},
+        {"number": 5, "popularity": 2, "model_prob": 0.15, "ratio": 0.9},
+        {"number": 7, "popularity": 5, "model_prob": 0.10, "ratio": 1.4},
+        {"number": 8, "popularity": 4, "model_prob": 0.05, "ratio": 0.5},
+        {"number": 9, "popularity": 6, "model_prob": 0.30, "ratio": 3.0},
+    ]}
+
+
+def _v2(picks, race_id=1, **kw) -> PredictionRecord:
+    return _record(race_id=race_id, agent="selector-v2", picks=picks,
+                   market_snapshot=kw.pop("market_snapshot", _v2_snapshot()), **kw)
+
+
+def test_v2_accepts_candidates_bought_or_excluded(settled_conn, tmp_path):
+    log = tmp_path / "log.jsonl"
+    append_prediction(_v2(
+        [Pick("複勝", [3], 6.0), Pick("ワイド", [3, 5], 4.0)],
+        excluded=[{"number": 7, "reason": "馬体重", "note": "-18kg"}]), log_path=log)
+    stored = json.loads(log.read_text(encoding="utf-8"))
+    assert stored["excluded"][0]["reason"] == "馬体重"
+    out = score_predictions(settled_conn, log_path=log)["vs_baselines"]
+    # 外さずに3頭を均等に買った場合。的中は3番の1.8倍だけ
+    assert out["5番人気以内でモデル上位3頭の複勝"]["baseline"]["roi"] == pytest.approx(0.6)
+
+
+@pytest.mark.parametrize("picks, kw, match", [
+    ([Pick("複勝", [3]), Pick("複勝", [5]), Pick("複勝", [9])], {}, "候補馬"),        # 候補外を買う
+    ([Pick("複勝", [3]), Pick("複勝", [5])], {}, "候補馬"),                           # 7番を黙って外す
+    ([Pick("複勝", [3]), Pick("複勝", [5])], {"excluded": [{"number": 7, "reason": "勘"}]}, "reason"),
+    ([Pick("複勝", [3])], {"skip_reason": "DBが古い"}, "同時に"),
+    ([Pick("複勝", [3])], {"market_snapshot": None}, "market_snapshot"),
+    ([], {}, "候補馬"),
+])
+def test_v2_rejects_records_that_break_the_rule(tmp_path, picks, kw, match):
+    with pytest.raises(ValueError, match=match):
+        append_prediction(_v2(picks, **kw), log_path=tmp_path / "log.jsonl")
+
+
+def test_v2_skip_is_logged_and_not_scored(settled_conn, tmp_path):
+    log = tmp_path / "log.jsonl"
+    append_prediction(_v2([], skip_reason="DBが古い", market_snapshot=None), log_path=log)
+    out = score_predictions(settled_conn, log_path=log)
+    assert out["n_races_skipped"] == 1
+    assert out["overall"] is None and out["vs_baselines"] == {}
+
+
+def test_excluded_and_skip_are_only_for_v2(tmp_path):
+    with pytest.raises(ValueError, match="selector-v2"):
+        append_prediction(_record(race_id=1, skip_reason="DBが古い"), log_path=tmp_path / "log.jsonl")
